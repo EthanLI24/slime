@@ -796,7 +796,7 @@ def policy_loss_function(
         kl_loss = sum_of_sample_mean(kl)
 
         loss = loss + args.kl_loss_coef * kl_loss
-    
+
     # Safe-region alignment aux loss: pull medium train/rollout mismatch back to 0.
     align_loss = None
     align_frac = None
@@ -848,7 +848,7 @@ def policy_loss_function(
     if args.rollout_align_enable:
         reported_loss["align_loss"] = align_loss.clone().detach()
         reported_loss["align_frac"] = align_frac.clone().detach()
-        
+
     if args.use_opsm:
         reported_loss["opsm_clipfrac"] = opsm_clipfrac
 

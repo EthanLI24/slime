@@ -135,10 +135,7 @@ def test_exact_higher_quantiles_match_torch_with_duplicates_and_boundaries():
     values = torch.tensor([4.0, 1.0, 4.0, 2.0, 3.0, 4.0])
     quantiles = [0.0, 0.2, 0.5, 0.95, 1.0]
     actual = exact_higher_quantiles(values, quantiles)
-    expected = [
-        torch.quantile(values, quantile, interpolation="higher").item()
-        for quantile in quantiles
-    ]
+    expected = [torch.quantile(values, quantile, interpolation="higher").item() for quantile in quantiles]
     assert actual == expected
 
 
@@ -256,9 +253,7 @@ def test_budget_cost_uses_the_same_clamped_tis_weights_as_loss():
     # x1=0.5 -> e=0.5 -> weight=0.55. Only the negative-delta token
     # contributes to removable Q3 PG mass.
     assert analysis.denominator == pytest.approx(expected_tis.sum().item())
-    assert analysis.candidate_stats[0, 1].item() == pytest.approx(
-        (1.0 - 0.55) * expected_tis[0].item()
-    )
+    assert analysis.candidate_stats[0, 1].item() == pytest.approx((1.0 - 0.55) * expected_tis[0].item())
 
 
 def test_vectorized_runtime_matches_scalar_segment_oracle():
@@ -304,9 +299,7 @@ def test_vectorized_runtime_matches_scalar_segment_oracle():
     expected_keys = []
     expected_stats = []
     expected_weights = [torch.ones_like(delta) for delta in raw_delta]
-    for sample_index, (delta, advantage, mask) in enumerate(
-        zip(raw_delta, advantages, masks, strict=True)
-    ):
+    for sample_index, (delta, advantage, mask) in enumerate(zip(raw_delta, advantages, masks, strict=True)):
         tis = torch.exp(delta).clamp(min=0.1, max=2.0)
         for segment_index, start in enumerate(range(0, delta.numel(), 3)):
             end = min(start + 3, delta.numel())
@@ -425,9 +418,7 @@ def test_partial_state_truncates_when_checkpoint_rolls_back(tmp_path):
     partial = new_partial_state(config)
     for rollout_id in range(4):
         partial["collected_rollout_ids"].append(rollout_id)
-        partial["rounds"].append(
-            save_reference_round_shard(state_path, rollout_id, payload)
-        )
+        partial["rounds"].append(save_reference_round_shard(state_path, rollout_id, payload))
     save_partial_state(partial_path, partial)
 
     removed = reconcile_partial_state(partial, start_rollout_id=2, config=config)
@@ -498,25 +489,15 @@ def _valid_training_args(**overrides):
 
 def test_training_arg_validation_catches_implicit_multi_step_and_missing_advantages():
     validate_segment_gate_training_args(_valid_training_args())
-    validate_segment_gate_training_args(
-        _valid_training_args(num_steps_per_rollout=1)
-    )
+    validate_segment_gate_training_args(_valid_training_args(num_steps_per_rollout=1))
     with pytest.raises(ValueError, match="num-steps-per-rollout 1"):
-        validate_segment_gate_training_args(
-            _valid_training_args(num_steps_per_rollout=2)
-        )
+        validate_segment_gate_training_args(_valid_training_args(num_steps_per_rollout=2))
     with pytest.raises(ValueError, match="exactly one optimizer step"):
-        validate_segment_gate_training_args(
-            _valid_training_args(global_batch_size=8)
-        )
+        validate_segment_gate_training_args(_valid_training_args(global_batch_size=8))
     with pytest.raises(ValueError, match="advantage and old-logprob"):
-        validate_segment_gate_training_args(
-            _valid_training_args(compute_advantages_and_returns=False)
-        )
+        validate_segment_gate_training_args(_valid_training_args(compute_advantages_and_returns=False))
     with pytest.raises(ValueError, match="tensor_model_parallel_size=1"):
-        validate_segment_gate_training_args(
-            _valid_training_args(tensor_model_parallel_size=2)
-        )
+        validate_segment_gate_training_args(_valid_training_args(tensor_model_parallel_size=2))
 
 
 def _single_sample_mean(mask):

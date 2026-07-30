@@ -66,17 +66,11 @@ class SegmentGateConfig:
             if not 0 < value < 1:
                 raise ValueError(f"absolute-risk segment gate {name} must be in (0, 1), got {value}")
         if not 0 <= self.weight_min <= 1:
-            raise ValueError(
-                f"absolute-risk segment gate weight_min must be in [0, 1], got {self.weight_min}"
-            )
+            raise ValueError(f"absolute-risk segment gate weight_min must be in [0, 1], got {self.weight_min}")
         if not 0 <= self.budget_max <= 1:
-            raise ValueError(
-                f"absolute-risk segment gate budget_max must be in [0, 1], got {self.budget_max}"
-            )
+            raise ValueError(f"absolute-risk segment gate budget_max must be in [0, 1], got {self.budget_max}")
         if self.quantile_deep <= self.quantile_repair:
-            raise ValueError(
-                "absolute-risk segment gate quantile_deep must be greater than quantile_repair"
-            )
+            raise ValueError("absolute-risk segment gate quantile_deep must be greater than quantile_repair")
 
     def calibration_parameters(self) -> dict[str, Any]:
         """Return parameters that determine the frozen reference thresholds."""
@@ -194,9 +188,7 @@ def build_reference_payload(
         local_segment_ids = eligible.to(torch.int64).cumsum(dim=0) - 1 + next_segment_id
         eligible_negative = eligible.unsqueeze(1) & mask_2d & (delta_2d < 0)
         eligible_negative_depths.append(-delta_2d[eligible_negative])
-        eligible_negative_segment_ids.append(
-            local_segment_ids.unsqueeze(1).expand_as(delta_2d)[eligible_negative]
-        )
+        eligible_negative_segment_ids.append(local_segment_ids.unsqueeze(1).expand_as(delta_2d)[eligible_negative])
         next_segment_id += eligible_x1.numel()
 
     if valid_token_counts:
@@ -233,12 +225,8 @@ def _validate_reference_payload(payload: dict[str, torch.Tensor | int]) -> None:
         if not isinstance(value, torch.Tensor) or value.ndim != 1:
             raise ValueError(f"reference payload field {field} must be a 1D tensor")
         if value.dtype != dtype:
-            raise ValueError(
-                f"reference payload field {field} has dtype {value.dtype}; expected {dtype}"
-            )
-    if payload["eligible_negative_depths"].numel() != payload[
-        "eligible_negative_segment_ids"
-    ].numel():
+            raise ValueError(f"reference payload field {field} has dtype {value.dtype}; expected {dtype}")
+    if payload["eligible_negative_depths"].numel() != payload["eligible_negative_segment_ids"].numel():
         raise ValueError("eligible negative depth and segment-id counts do not match")
     if payload["segment_x1"].numel() != payload["segment_valid_counts"].numel():
         raise ValueError("segment feature and valid-count lengths do not match")
@@ -265,9 +253,7 @@ def merge_reference_payloads(
         segment_x1.append(payload["segment_x1"])
         segment_valid_counts.append(payload["segment_valid_counts"])
         eligible_negative_depths.append(payload["eligible_negative_depths"])
-        eligible_negative_segment_ids.append(
-            payload["eligible_negative_segment_ids"] + segment_offset
-        )
+        eligible_negative_segment_ids.append(payload["eligible_negative_segment_ids"] + segment_offset)
         segment_offset += int(payload["num_eligible_segments"])
         num_valid_tokens += int(payload["num_valid_tokens"])
 
@@ -398,15 +384,9 @@ def calibrate_segment_gate(
         raise ValueError("provide exactly one of reference_rounds or merged_reference")
     expected_ids = list(range(config.ref_start_rollout, config.activation_rollout))
     if collected_rollout_ids != expected_ids:
-        raise ValueError(
-            f"reference rollout ids must be exactly {expected_ids}, got {collected_rollout_ids}"
-        )
+        raise ValueError(f"reference rollout ids must be exactly {expected_ids}, got {collected_rollout_ids}")
 
-    merged = (
-        merge_reference_payloads(reference_rounds)
-        if reference_rounds is not None
-        else merged_reference
-    )
+    merged = merge_reference_payloads(reference_rounds) if reference_rounds is not None else merged_reference
     assert merged is not None
     _validate_reference_payload(merged)
     negative_depths = merged["all_negative_depths"]
@@ -517,8 +497,7 @@ def validate_segment_gate_state(state: dict[str, Any], config: SegmentGateConfig
     expected_fingerprint = segment_gate_fingerprint(config)
     if state.get("fingerprint") != expected_fingerprint:
         raise ValueError(
-            "absolute-risk segment-gate state fingerprint does not match "
-            "the current calibration parameters"
+            "absolute-risk segment-gate state fingerprint does not match " "the current calibration parameters"
         )
     if state.get("reference_window", {}).get("activation_rollout") != config.activation_rollout:
         raise ValueError("absolute-risk segment-gate state has an unexpected activation rollout")
@@ -591,9 +570,7 @@ def _round_entry(payload: dict[str, torch.Tensor | int], rollout_id: int) -> dic
     return {
         "rollout_id": rollout_id,
         "shard_file": f"rollout_{rollout_id:08d}.pt",
-        "field_lengths": {
-            field: int(payload[field].numel()) for field in REFERENCE_TENSOR_FIELDS
-        },
+        "field_lengths": {field: int(payload[field].numel()) for field in REFERENCE_TENSOR_FIELDS},
         "num_valid_tokens": int(payload["num_valid_tokens"]),
         "num_eligible_segments": int(payload["num_eligible_segments"]),
     }
@@ -602,8 +579,7 @@ def _round_entry(payload: dict[str, torch.Tensor | int], rollout_id: int) -> dic
 def validate_partial_state(partial: dict[str, Any], config: SegmentGateConfig) -> None:
     if "reference_rounds" in partial:
         raise ValueError(
-            "legacy monolithic absolute-risk segment-gate partial state is unsupported; "
-            "delete it and recalibrate"
+            "legacy monolithic absolute-risk segment-gate partial state is unsupported; " "delete it and recalibrate"
         )
     if partial.get("schema_version") != SEGMENT_GATE_PARTIAL_SCHEMA_VERSION:
         raise ValueError("unsupported absolute-risk segment-gate partial-state schema")
@@ -611,8 +587,7 @@ def validate_partial_state(partial: dict[str, Any], config: SegmentGateConfig) -
         raise ValueError("unexpected absolute-risk segment-gate partial-state algorithm")
     if partial.get("fingerprint") != segment_gate_fingerprint(config):
         raise ValueError(
-            "absolute-risk segment-gate partial-state fingerprint does not match "
-            "current calibration parameters"
+            "absolute-risk segment-gate partial-state fingerprint does not match " "current calibration parameters"
         )
 
     rollout_ids = partial.get("collected_rollout_ids", [])
@@ -636,9 +611,7 @@ def validate_partial_state(partial: dict[str, Any], config: SegmentGateConfig) -
     for rollout_id, entry in zip(rollout_ids, rounds, strict=True):
         expected_file = f"rollout_{rollout_id:08d}.pt"
         if entry.get("rollout_id") != rollout_id or entry.get("shard_file") != expected_file:
-            raise ValueError(
-                f"absolute-risk segment-gate partial metadata is invalid for rollout {rollout_id}"
-            )
+            raise ValueError(f"absolute-risk segment-gate partial metadata is invalid for rollout {rollout_id}")
         lengths = entry.get("field_lengths", {})
         if set(lengths) != set(REFERENCE_TENSOR_FIELDS):
             raise ValueError(
@@ -709,26 +682,16 @@ def load_reference_round_shard(
         raise ValueError(f"invalid reference shard filename for rollout {rollout_id}")
     shard_path = partial_shard_dir(state_path) / expected_file
     if not shard_path.exists():
-        raise FileNotFoundError(
-            f"missing absolute-risk segment-gate reference shard: {shard_path}"
-        )
+        raise FileNotFoundError(f"missing absolute-risk segment-gate reference shard: {shard_path}")
     payload = _safe_torch_load(shard_path)
     _validate_reference_payload(payload)
-    actual_lengths = {
-        field: int(payload[field].numel()) for field in REFERENCE_TENSOR_FIELDS
-    }
+    actual_lengths = {field: int(payload[field].numel()) for field in REFERENCE_TENSOR_FIELDS}
     if actual_lengths != entry["field_lengths"]:
-        raise ValueError(
-            f"reference shard lengths do not match manifest for rollout {rollout_id}"
-        )
+        raise ValueError(f"reference shard lengths do not match manifest for rollout {rollout_id}")
     if int(payload["num_valid_tokens"]) != int(entry["num_valid_tokens"]):
-        raise ValueError(
-            f"reference shard valid-token count does not match manifest for rollout {rollout_id}"
-        )
+        raise ValueError(f"reference shard valid-token count does not match manifest for rollout {rollout_id}")
     if int(payload["num_eligible_segments"]) != int(entry["num_eligible_segments"]):
-        raise ValueError(
-            f"reference shard segment count does not match manifest for rollout {rollout_id}"
-        )
+        raise ValueError(f"reference shard segment count does not match manifest for rollout {rollout_id}")
     return payload
 
 
@@ -744,12 +707,10 @@ def merge_reference_shards(
     """Merge manifest shards using one preallocated destination per field."""
 
     total_lengths = {
-        field: sum(entry["field_lengths"][field] for entry in partial["rounds"])
-        for field in REFERENCE_TENSOR_FIELDS
+        field: sum(entry["field_lengths"][field] for entry in partial["rounds"]) for field in REFERENCE_TENSOR_FIELDS
     }
     merged = {
-        field: torch.empty(total_lengths[field], dtype=dtype)
-        for field, dtype in REFERENCE_TENSOR_FIELDS.items()
+        field: torch.empty(total_lengths[field], dtype=dtype) for field, dtype in REFERENCE_TENSOR_FIELDS.items()
     }
     field_offsets = {field: 0 for field in REFERENCE_TENSOR_FIELDS}
     segment_offset = 0
@@ -872,9 +833,7 @@ def _normalized_exceedance_tensor(
 ) -> torch.Tensor:
     if not feature["active"]:
         return torch.full_like(values, float("-inf"))
-    return (values - float(feature["theta_ref"])) / (
-        float(feature["theta_full"]) - float(feature["theta_ref"])
-    )
+    return (values - float(feature["theta_ref"])) / (float(feature["theta_full"]) - float(feature["theta_ref"]))
 
 
 def _sum_scalars(values: list[torch.Tensor], device: torch.device) -> torch.Tensor:
@@ -967,16 +926,8 @@ def analyze_segment_gate(
         exceedance = torch.maximum(e1, e2)
         triggered = eligible & (exceedance > 0)
 
-        x1_triggered = (
-            eligible
-            & bool(thresholds["x1"]["active"])
-            & (x1 > float(thresholds["x1"]["theta_ref"]))
-        )
-        x2_triggered = (
-            eligible
-            & bool(thresholds["x2"]["active"])
-            & (x2 > float(thresholds["x2"]["theta_ref"]))
-        )
+        x1_triggered = eligible & bool(thresholds["x1"]["active"]) & (x1 > float(thresholds["x1"]["theta_ref"]))
+        x2_triggered = eligible & bool(thresholds["x2"]["active"]) & (x2 > float(thresholds["x2"]["theta_ref"]))
         x1_trigger_counts.append(x1_triggered.sum())
         x2_trigger_counts.append(x2_triggered.sum())
         positive_e_sums.append(torch.where(triggered, exceedance, 0).sum())
@@ -1030,9 +981,7 @@ def analyze_segment_gate(
 
     if candidate_keys:
         candidate_keys_cpu = torch.cat(candidate_keys, dim=0).detach().cpu()
-        candidate_stats_cpu = (
-            torch.cat(candidate_stats, dim=0).detach().to(device="cpu", dtype=torch.float64)
-        )
+        candidate_stats_cpu = torch.cat(candidate_stats, dim=0).detach().to(device="cpu", dtype=torch.float64)
         candidate_flat_indices_device = torch.cat(candidate_flat_indices, dim=0)
         candidate_weights_device = torch.cat(candidate_weights, dim=0)
     else:
@@ -1041,25 +990,25 @@ def analyze_segment_gate(
         candidate_flat_indices_device = torch.empty(0, device=device, dtype=torch.int64)
         candidate_weights_device = torch.empty(0, device=device, dtype=torch.float32)
 
-    max_e = (
-        torch.stack(positive_e_maxima).max()
-        if positive_e_maxima
-        else torch.tensor(float("-inf"), device=device)
-    )
+    max_e = torch.stack(positive_e_maxima).max() if positive_e_maxima else torch.tensor(float("-inf"), device=device)
     max_e = torch.where(torch.isfinite(max_e), max_e, torch.zeros_like(max_e))
-    metric_tensor = torch.stack(
-        [
-            _sum_scalars(denominators, device),
-            _sum_scalars(proposed_costs, device),
-            _sum_scalars(valid_token_counts, device),
-            _sum_scalars(q3_token_counts, device),
-            _sum_scalars(eligible_counts, device),
-            _sum_scalars(x1_trigger_counts, device),
-            _sum_scalars(x2_trigger_counts, device),
-            _sum_scalars(positive_e_sums, device),
-            max_e.to(dtype=torch.float64),
-        ]
-    ).detach().cpu()
+    metric_tensor = (
+        torch.stack(
+            [
+                _sum_scalars(denominators, device),
+                _sum_scalars(proposed_costs, device),
+                _sum_scalars(valid_token_counts, device),
+                _sum_scalars(q3_token_counts, device),
+                _sum_scalars(eligible_counts, device),
+                _sum_scalars(x1_trigger_counts, device),
+                _sum_scalars(x2_trigger_counts, device),
+                _sum_scalars(positive_e_sums, device),
+                max_e.to(dtype=torch.float64),
+            ]
+        )
+        .detach()
+        .cpu()
+    )
     (
         denominator_value,
         proposed_cost_value,
@@ -1113,9 +1062,7 @@ def select_budgeted_segments(
     if candidate_keys.ndim != 2 or candidate_keys.shape[1] != 3:
         raise ValueError("candidate_keys must have shape [num_candidates, 3]")
     num_candidates = candidate_keys.shape[0]
-    if candidate_e.shape != (num_candidates,) or candidate_pg_cost.shape != (
-        num_candidates,
-    ):
+    if candidate_e.shape != (num_candidates,) or candidate_pg_cost.shape != (num_candidates,):
         raise ValueError("candidate feature and cost tensors must match candidate_keys")
     if num_candidates == 0:
         return torch.empty(0, dtype=torch.bool)
@@ -1137,11 +1084,7 @@ def select_budgeted_segments(
     tolerance = max(1e-12, budget * 1e-12)
     cumulative_cost = np.cumsum(costs[order], dtype=np.float64)
     over_budget = cumulative_cost > budget + tolerance
-    prefix_length = (
-        int(np.flatnonzero(over_budget)[0])
-        if np.any(over_budget)
-        else num_candidates
-    )
+    prefix_length = int(np.flatnonzero(over_budget)[0]) if np.any(over_budget) else num_candidates
     accepted = np.zeros(num_candidates, dtype=np.bool_)
     accepted[order[:prefix_length]] = True
     return torch.from_numpy(accepted)
@@ -1174,23 +1117,15 @@ def materialize_segment_weights(
         flat_segment_weights[accepted_indices] = analysis.candidate_weights[accepted_mask]
 
     weights: list[torch.Tensor] = []
-    for sample_index, (raw_delta, loss_mask) in enumerate(
-        zip(raw_delta_list, loss_masks, strict=True)
-    ):
+    for sample_index, (raw_delta, loss_mask) in enumerate(zip(raw_delta_list, loss_masks, strict=True)):
         length = analysis.sample_lengths[sample_index]
         num_segments = analysis.sample_num_segments[sample_index]
         if length == 0:
             weights.append(torch.empty_like(raw_delta, dtype=torch.float32))
             continue
         segment_offset = analysis.sample_segment_offsets[sample_index]
-        segment_weights = flat_segment_weights[
-            segment_offset : segment_offset + num_segments
-        ]
-        token_weights = (
-            segment_weights.unsqueeze(1)
-            .expand(num_segments, analysis.window_size)
-            .reshape(-1)[:length]
-        )
+        segment_weights = flat_segment_weights[segment_offset : segment_offset + num_segments]
+        token_weights = segment_weights.unsqueeze(1).expand(num_segments, analysis.window_size).reshape(-1)[:length]
         apply_mask = (raw_delta < 0) & (loss_mask.to(raw_delta.device) > 0)
         weights.append(
             torch.where(
@@ -1213,9 +1148,7 @@ def apply_segment_pg_weights(
         dtype=pg_loss.dtype,
     )
     if weights.shape != pg_loss.shape:
-        raise ValueError(
-            f"segment_pg_weights shape {weights.shape} does not match pg_loss {pg_loss.shape}"
-        )
+        raise ValueError(f"segment_pg_weights shape {weights.shape} does not match pg_loss {pg_loss.shape}")
     return pg_loss * weights
 
 
@@ -1227,9 +1160,7 @@ def local_gate_statistics(
         raise ValueError("accepted candidate mask does not match segment analysis")
     accepted_mask = accepted_candidate_mask.to(device="cpu", dtype=torch.bool)
     actual_pg_cost = float(analysis.candidate_stats[accepted_mask, 1].sum().item())
-    actual_token_removed = float(
-        analysis.candidate_stats[accepted_mask, 2].sum().item()
-    )
+    actual_token_removed = float(analysis.candidate_stats[accepted_mask, 2].sum().item())
     candidate_count = float(analysis.num_candidates)
     admitted_count = float(accepted_mask.sum().item())
     return {
@@ -1275,45 +1206,30 @@ def validate_segment_gate_training_args(args: Any) -> SegmentGateConfig:
             "precomputation; remove --disable-compute-advantages-and-returns"
         )
     if args.advantage_estimator != "grpo":
-        raise ValueError(
-            "absolute-risk segment gate currently requires --advantage-estimator grpo"
-        )
+        raise ValueError("absolute-risk segment gate currently requires --advantage-estimator grpo")
     if not args.use_tis:
         raise ValueError("absolute-risk segment gate requires standard TIS (--use-tis)")
     if args.custom_tis_function_path is not None:
-        raise ValueError(
-            "absolute-risk segment gate does not support --custom-tis-function-path"
-        )
+        raise ValueError("absolute-risk segment gate does not support --custom-tis-function-path")
     if args.use_opsm:
         raise ValueError("absolute-risk segment gate does not support --use-opsm")
     if args.custom_pg_loss_reducer_function_path is not None:
-        raise ValueError(
-            "absolute-risk segment gate requires the standard fixed-token PG reducer"
-        )
+        raise ValueError("absolute-risk segment gate requires the standard fixed-token PG reducer")
     if not args.calculate_per_token_loss:
         raise ValueError(
             "absolute-risk segment gate requires --calculate-per-token-loss "
             "so the PG-mass budget matches the documented fixed-token denominator"
         )
     if args.use_opd:
-        raise ValueError(
-            "absolute-risk segment gate currently does not support token-varying "
-            "OPD advantages"
-        )
+        raise ValueError("absolute-risk segment gate currently does not support token-varying " "OPD advantages")
     if args.use_rollout_logprobs:
         raise ValueError("absolute-risk segment gate requires recomputed train logprobs")
     if args.update_weights_interval != 1:
-        raise ValueError(
-            "absolute-risk segment gate requires --update-weights-interval 1"
-        )
+        raise ValueError("absolute-risk segment gate requires --update-weights-interval 1")
     if args.num_steps_per_rollout is not None and args.num_steps_per_rollout != 1:
-        raise ValueError(
-            "absolute-risk segment gate requires --num-steps-per-rollout 1"
-        )
+        raise ValueError("absolute-risk segment gate requires --num-steps-per-rollout 1")
     if args.num_steps_per_rollout is None:
-        expected_global_batch_size = (
-            args.rollout_batch_size * args.n_samples_per_prompt
-        )
+        expected_global_batch_size = args.rollout_batch_size * args.n_samples_per_prompt
         if args.global_batch_size != expected_global_batch_size:
             raise ValueError(
                 "absolute-risk segment gate requires exactly one optimizer step "
@@ -1322,11 +1238,7 @@ def validate_segment_gate_training_args(args: Any) -> SegmentGateConfig:
                 f"{args.global_batch_size}"
             )
     if getattr(args, "context_parallel_size", 1) != 1:
-        raise ValueError(
-            "absolute-risk segment gate currently requires context_parallel_size=1"
-        )
+        raise ValueError("absolute-risk segment gate currently requires context_parallel_size=1")
     if getattr(args, "tensor_model_parallel_size", 1) != 1:
-        raise ValueError(
-            "absolute-risk segment gate currently requires tensor_model_parallel_size=1"
-        )
+        raise ValueError("absolute-risk segment gate currently requires tensor_model_parallel_size=1")
     return config_from_args(args)

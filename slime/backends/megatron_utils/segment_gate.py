@@ -50,17 +50,12 @@ class MegatronSegmentGate:
             raise ValueError("absolute-risk segment gate currently requires cp_size==1")
         if mpu.get_tensor_model_parallel_world_size() != 1:
             raise ValueError("absolute-risk segment gate currently requires tp_size==1")
-        self.state_path = (
-            Path(args.seg_state_path) if args.seg_state_path is not None else None
-        )
-        self.partial_path = (
-            partial_state_path(self.state_path) if self.state_path is not None else None
-        )
+        self.state_path = Path(args.seg_state_path) if args.seg_state_path is not None else None
+        self.partial_path = partial_state_path(self.state_path) if self.state_path is not None else None
         self._is_last_stage = mpu.is_pipeline_last_stage()
         self._is_reference_worker = self._is_last_stage
         self._is_coordinator = (
-            self._is_reference_worker
-            and mpu.get_data_parallel_rank(with_context_parallel=False) == 0
+            self._is_reference_worker and mpu.get_data_parallel_rank(with_context_parallel=False) == 0
         )
         self._coordinator_rank = self._find_coordinator_rank()
         self._partial: dict[str, Any] | None = None
@@ -99,17 +94,13 @@ class MegatronSegmentGate:
         )
         bootstrap = objects[0]
         if bootstrap.get("error") is not None:
-            raise RuntimeError(
-                "absolute-risk segment-gate coordinator bootstrap failed: "
-                f"{bootstrap['error']}"
-            )
+            raise RuntimeError("absolute-risk segment-gate coordinator bootstrap failed: " f"{bootstrap['error']}")
         self.state = bootstrap["state"]
         self.collected_rollout_ids = list(bootstrap["collected_rollout_ids"])
 
         if self.state is not None:
             logger.info(
-                "Loaded absolute-risk segment-gate calibration; "
-                "activation_rollout=%s state=%s",
+                "Loaded absolute-risk segment-gate calibration; " "activation_rollout=%s state=%s",
                 self.state["reference_window"]["activation_rollout"],
                 self.state_path,
             )
@@ -128,13 +119,10 @@ class MegatronSegmentGate:
             validate_final_state_resume(start_rollout_id, self.config)
             assert self.partial_path is not None
             self.state = load_segment_gate_state(self.state_path, self.config)
-            self.collected_rollout_ids = list(
-                self.state["reference_window"]["rollout_ids"]
-            )
+            self.collected_rollout_ids = list(self.state["reference_window"]["rollout_ids"])
             if self.partial_path.exists():
                 logger.warning(
-                    "Ignoring stale absolute-risk segment-gate partial manifest "
-                    "because final state exists: %s",
+                    "Ignoring stale absolute-risk segment-gate partial manifest " "because final state exists: %s",
                     self.partial_path,
                 )
         elif self.partial_path is not None and self.partial_path.exists():
@@ -153,9 +141,7 @@ class MegatronSegmentGate:
                     "reference rollouts after checkpoint rollback",
                     len(self._partial["collected_rollout_ids"]),
                 )
-            self.collected_rollout_ids = list(
-                self._partial["collected_rollout_ids"]
-            )
+            self.collected_rollout_ids = list(self._partial["collected_rollout_ids"])
             if len(self.collected_rollout_ids) == self.config.ref_rounds:
                 if start_rollout_id != self.config.activation_rollout:
                     raise ValueError(
@@ -183,9 +169,7 @@ class MegatronSegmentGate:
         assert self._is_coordinator
         assert self._partial is not None
         if self.state_path is None:
-            merged_reference = merge_reference_payloads(
-                self._memory_reference_rounds
-            )
+            merged_reference = merge_reference_payloads(self._memory_reference_rounds)
         else:
             merged_reference = merge_reference_shards(
                 self.state_path,
@@ -205,8 +189,7 @@ class MegatronSegmentGate:
                 self.partial_path.unlink()
         self._memory_reference_rounds.clear()
         logger.info(
-            "Calibrated absolute-risk segment gate: tau_deep=%.6f "
-            "tau_repair=%.6f pf=%.6f union_fpr=%.6f state=%s",
+            "Calibrated absolute-risk segment gate: tau_deep=%.6f " "tau_repair=%.6f pf=%.6f union_fpr=%.6f state=%s",
             self.state["thresholds"]["tau_deep"],
             self.state["thresholds"]["tau_repair"],
             self.state["thresholds"]["pf"],
@@ -218,8 +201,7 @@ class MegatronSegmentGate:
     def _raw_delta_list(rollout_data: RolloutBatch) -> list[torch.Tensor]:
         if "log_probs" not in rollout_data or "rollout_log_probs" not in rollout_data:
             raise ValueError(
-                "absolute-risk segment gate requires both pre-update train log_probs "
-                "and rollout_log_probs"
+                "absolute-risk segment gate requires both pre-update train log_probs " "and rollout_log_probs"
             )
         return [
             (train_logp - rollout_logp).detach()
@@ -234,8 +216,7 @@ class MegatronSegmentGate:
         if not self._is_last_stage:
             return
         rollout_data["segment_pg_weights"] = [
-            torch.ones_like(logp, dtype=torch.float32)
-            for logp in rollout_data["log_probs"]
+            torch.ones_like(logp, dtype=torch.float32) for logp in rollout_data["log_probs"]
         ]
 
     def _attach_scalar_metrics(
@@ -254,9 +235,7 @@ class MegatronSegmentGate:
         rollout_id: int,
         rollout_data: RolloutBatch,
     ) -> None:
-        expected_rollout_id = self.config.ref_start_rollout + len(
-            self.collected_rollout_ids
-        )
+        expected_rollout_id = self.config.ref_start_rollout + len(self.collected_rollout_ids)
         if rollout_id < expected_rollout_id:
             return
         if rollout_id > expected_rollout_id:
@@ -273,17 +252,13 @@ class MegatronSegmentGate:
                 loss_masks=rollout_data["loss_masks"],
                 window_size=self.config.window_size,
             )
-            dp_world_size = mpu.get_data_parallel_world_size(
-                with_context_parallel=False
-            )
+            dp_world_size = mpu.get_data_parallel_world_size(with_context_parallel=False)
             gathered_payloads = [None] * dp_world_size if self._is_coordinator else None
             dist.gather_object(
                 local_payload,
                 gathered_payloads,
                 dst=mpu.get_data_parallel_src_rank(with_context_parallel=False),
-                group=mpu.get_data_parallel_group_gloo(
-                    with_context_parallel=False
-                ),
+                group=mpu.get_data_parallel_group_gloo(with_context_parallel=False),
             )
             if self._is_coordinator:
                 try:
@@ -302,9 +277,7 @@ class MegatronSegmentGate:
                     self._partial["collected_rollout_ids"].append(rollout_id)
                     if round_entry is not None:
                         self._partial["rounds"].append(round_entry)
-                    self.collected_rollout_ids = list(
-                        self._partial["collected_rollout_ids"]
-                    )
+                    self.collected_rollout_ids = list(self._partial["collected_rollout_ids"])
                     if self.partial_path is not None:
                         save_partial_state(self.partial_path, self._partial)
                     if len(self.collected_rollout_ids) == self.config.ref_rounds:
@@ -327,10 +300,7 @@ class MegatronSegmentGate:
         )
         progress = objects[0]
         if progress.get("error") is not None:
-            raise RuntimeError(
-                "absolute-risk segment-gate reference calibration failed: "
-                f"{progress['error']}"
-            )
+            raise RuntimeError("absolute-risk segment-gate reference calibration failed: " f"{progress['error']}")
         self.state = progress["state"]
         self.collected_rollout_ids = list(progress["collected_rollout_ids"])
 
@@ -344,16 +314,10 @@ class MegatronSegmentGate:
         )
         dist.all_reduce(
             local_totals,
-            group=mpu.get_data_parallel_group_gloo(
-                with_context_parallel=False
-            ),
+            group=mpu.get_data_parallel_group_gloo(with_context_parallel=False),
         )
         global_denominator, global_proposed_cost = local_totals.tolist()
-        proposed_budget = (
-            global_proposed_cost / global_denominator
-            if global_denominator > 0
-            else 0.0
-        )
+        proposed_budget = global_proposed_cost / global_denominator if global_denominator > 0 else 0.0
         budget_saturated = proposed_budget > self.config.budget_max
 
         if not budget_saturated:
@@ -362,23 +326,17 @@ class MegatronSegmentGate:
                 dtype=torch.bool,
             )
         else:
-            dp_world_size = mpu.get_data_parallel_world_size(
-                with_context_parallel=False
-            )
+            dp_world_size = mpu.get_data_parallel_world_size(with_context_parallel=False)
             local_candidates = {
                 "keys": analysis.candidate_keys,
                 "e": analysis.candidate_stats[:, 0],
                 "pg_cost": analysis.candidate_stats[:, 1],
             }
-            gathered_candidates: list[dict[str, torch.Tensor] | None] = [
-                None
-            ] * dp_world_size
+            gathered_candidates: list[dict[str, torch.Tensor] | None] = [None] * dp_world_size
             dist.all_gather_object(
                 gathered_candidates,
                 local_candidates,
-                group=mpu.get_data_parallel_group_gloo(
-                    with_context_parallel=False
-                ),
+                group=mpu.get_data_parallel_group_gloo(with_context_parallel=False),
             )
             global_keys = torch.cat(
                 [candidate["keys"] for candidate in gathered_candidates],
@@ -399,16 +357,10 @@ class MegatronSegmentGate:
                 denominator=global_denominator,
                 budget_max=self.config.budget_max,
             )
-            local_dp_rank = mpu.get_data_parallel_rank(
-                with_context_parallel=False
-            )
-            accepted_candidate_mask = accepted_global_mask[
-                global_keys[:, 0] == local_dp_rank
-            ]
+            local_dp_rank = mpu.get_data_parallel_rank(with_context_parallel=False)
+            accepted_candidate_mask = accepted_global_mask[global_keys[:, 0] == local_dp_rank]
             if accepted_candidate_mask.numel() != analysis.num_candidates:
-                raise RuntimeError(
-                    "global segment-gate budget decision returned an invalid local mask"
-                )
+                raise RuntimeError("global segment-gate budget decision returned an invalid local mask")
 
         return {
             "accepted_candidate_mask": accepted_candidate_mask,
@@ -441,18 +393,14 @@ class MegatronSegmentGate:
         values = torch.tensor([local[key] for key in sum_keys], dtype=torch.float64)
         dist.all_reduce(
             values,
-            group=mpu.get_data_parallel_group_gloo(
-                with_context_parallel=False
-            ),
+            group=mpu.get_data_parallel_group_gloo(with_context_parallel=False),
         )
         global_values = dict(zip(sum_keys, values.tolist(), strict=True))
         max_e = torch.tensor([local["positive_e_max"]], dtype=torch.float64)
         dist.all_reduce(
             max_e,
             op=dist.ReduceOp.MAX,
-            group=mpu.get_data_parallel_group_gloo(
-                with_context_parallel=False
-            ),
+            group=mpu.get_data_parallel_group_gloo(with_context_parallel=False),
         )
 
         eligible = max(global_values["eligible_segments"], 1.0)
@@ -462,28 +410,16 @@ class MegatronSegmentGate:
         q3_tokens = global_values["q3_tokens"]
         return {
             "seg_trigger_frac": candidates / eligible,
-            "seg_x1_trigger_frac": global_values["x1_triggered_segments"]
-            / eligible,
-            "seg_x2_trigger_frac": global_values["x2_triggered_segments"]
-            / eligible,
-            "seg_exceed_mean": global_values["positive_e_sum"]
-            / max(candidates, 1.0),
+            "seg_x1_trigger_frac": global_values["x1_triggered_segments"] / eligible,
+            "seg_x2_trigger_frac": global_values["x2_triggered_segments"] / eligible,
+            "seg_exceed_mean": global_values["positive_e_sum"] / max(candidates, 1.0),
             "seg_exceed_max": float(max_e.item()),
-            "seg_pg_mass_removed": (
-                global_values["actual_pg_cost"] / pg_denominator
-                if pg_denominator > 0
-                else 0.0
-            ),
-            "seg_token_weight_removed": global_values["actual_token_removed"]
-            / valid_tokens,
+            "seg_pg_mass_removed": (global_values["actual_pg_cost"] / pg_denominator if pg_denominator > 0 else 0.0),
+            "seg_token_weight_removed": global_values["actual_token_removed"] / valid_tokens,
             "seg_budget_saturated": float(budget_saturated),
             "seg_candidate_segments": candidates,
             "seg_admitted_segments": global_values["admitted_segments"],
-            "seg_q3_weight_mean": (
-                global_values["q3_weight_sum"] / q3_tokens
-                if q3_tokens > 0
-                else 1.0
-            ),
+            "seg_q3_weight_mean": (global_values["q3_weight_sum"] / q3_tokens if q3_tokens > 0 else 1.0),
         }
 
     def _apply_active_gate(
@@ -552,8 +488,7 @@ class MegatronSegmentGate:
             self._attach_scalar_metrics(
                 rollout_data,
                 {
-                    "seg_ref_progress": len(self.collected_rollout_ids)
-                    / self.config.ref_rounds,
+                    "seg_ref_progress": len(self.collected_rollout_ids) / self.config.ref_rounds,
                     "seg_ref_ready": float(self.state is not None),
                 },
             )
@@ -561,7 +496,6 @@ class MegatronSegmentGate:
 
         if self.state is None:
             raise ValueError(
-                "absolute-risk segment-gate reference calibration is incomplete "
-                f"at activation rollout {rollout_id}"
+                "absolute-risk segment-gate reference calibration is incomplete " f"at activation rollout {rollout_id}"
             )
         self._apply_active_gate(rollout_data)
