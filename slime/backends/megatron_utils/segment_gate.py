@@ -28,6 +28,7 @@ from slime.utils.segment_gate import (
     partial_state_path,
     reconcile_partial_state,
     remove_reference_shards,
+    resolve_segment_repair_tau,
     save_partial_state,
     save_reference_round_shard,
     save_segment_gate_state,
@@ -218,6 +219,18 @@ class MegatronSegmentGate:
         rollout_data["segment_pg_weights"] = [
             torch.ones_like(logp, dtype=torch.float32) for logp in rollout_data["log_probs"]
         ]
+        if self.args.seg_repair_enable:
+            # An explicit all-None list distinguishes the inactive reference
+            # window from a missing manager-produced batch field.
+            rollout_data["segment_repair_tau"] = [None for _ in rollout_data["log_probs"]]
+
+    def _attach_repair_threshold(self, rollout_data: RolloutBatch) -> None:
+        if not self.args.seg_repair_enable:
+            return
+        assert self.state is not None
+        tau_repair = resolve_segment_repair_tau([self.state.get("thresholds", {}).get("tau_repair")])
+        num_samples = len(rollout_data["response_lengths"])
+        rollout_data["segment_repair_tau"] = [tau_repair] * num_samples
 
     def _attach_scalar_metrics(
         self,
@@ -430,6 +443,7 @@ class MegatronSegmentGate:
         if not self._is_last_stage:
             return
 
+        self._attach_repair_threshold(rollout_data)
         raw_delta_list = self._raw_delta_list(rollout_data)
         dp_rank = mpu.get_data_parallel_rank(with_context_parallel=False)
         analysis = analyze_segment_gate(

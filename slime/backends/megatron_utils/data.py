@@ -417,6 +417,7 @@ def log_rollout_data(
                 "max_seq_lens",
                 "dynamic_global_batch_size",
                 "segment_pg_weights",
+                "segment_repair_tau",
             ]:
                 continue
             # Upload per sample mean for each rollout value

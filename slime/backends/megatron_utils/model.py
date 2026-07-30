@@ -371,6 +371,7 @@ def train_one_step(
                 "returns",
                 "rollout_log_probs",
                 "segment_pg_weights",
+                "segment_repair_tau",
                 "max_seq_lens",
                 "teacher_log_probs",
             ],
@@ -478,6 +479,10 @@ def train_one_step(
         num_samples_or_tokens = values[0]
         for key, value in zip(keys, values[1:], strict=False):
             loss_reduced[key] = value * mpu.get_context_parallel_world_size() / num_samples_or_tokens
+        if "seg_repair_excess_mass" in loss_reduced:
+            excess_mass = loss_reduced.pop("seg_repair_excess_mass")
+            trigger_fraction = loss_reduced["seg_repair_trigger_frac"]
+            loss_reduced["seg_repair_excess_mean"] = excess_mass / trigger_fraction if trigger_fraction > 0 else 0.0
         return loss_reduced, grad_norm
     return {}, grad_norm
 

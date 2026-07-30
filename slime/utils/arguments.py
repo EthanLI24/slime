@@ -980,8 +980,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--seg-quantile-repair",
                 type=float,
                 default=0.95,
-                help="Frozen reference quantile reserved for a future repair component; "
-                "it does not affect the current gate loss.",
+                help="Reference quantile used to freeze the Q3 deep-gap repair boundary. "
+                "It does not affect component-one gate weights.",
             )
             parser.add_argument(
                 "--seg-quantile-full",
@@ -1000,6 +1000,24 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 type=float,
                 default=0.25,
                 help="Maximum fraction of TIS-corrected absolute PG coefficient mass removed per rollout.",
+            )
+            parser.add_argument(
+                "--seg-repair-enable",
+                action="store_true",
+                default=False,
+                help="Enable Q3 deep-gap Huber repair after segment-gate calibration.",
+            )
+            parser.add_argument(
+                "--seg-repair-coef",
+                type=float,
+                default=0.1,
+                help="Lambda coefficient of the additive Q3 deep-gap repair loss.",
+            )
+            parser.add_argument(
+                "--seg-repair-huber-kappa",
+                type=float,
+                default=1.0,
+                help="Kappa transition point and gradient cap of the exact repair Huber loss.",
             )
 
             # Safe-region alignment: a light huber aux loss that pulls medium
@@ -1705,6 +1723,10 @@ def slime_validate_args(args):
 
     if args.use_rollout_logprobs:
         assert not args.use_tis, "use_rollout_logprobs and use_tis cannot be set at the same time."
+
+    from slime.utils.segment_gate import validate_segment_repair_training_args
+
+    validate_segment_repair_training_args(args)
 
     if args.seg_enable:
         from slime.utils.segment_gate import validate_segment_gate_training_args

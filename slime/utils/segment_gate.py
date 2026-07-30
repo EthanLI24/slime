@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1152,6 +1153,107 @@ def apply_segment_pg_weights(
     return pg_loss * weights
 
 
+def resolve_segment_repair_tau(
+    tau_values: list[float | None] | tuple[float | None, ...] | None,
+) -> float:
+    """Resolve one frozen repair threshold shared by a training microbatch."""
+
+    if not tau_values:
+        raise ValueError(
+            "segment repair requires an active segment-gate calibration with "
+            "segment_repair_tau attached to the training batch"
+        )
+    try:
+        tau_repair = float(tau_values[0])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("segment repair state is missing a numeric tau_repair threshold") from exc
+    # tau_repair == 0 would degenerate the deep-region trigger into all of Q3,
+    # which is a different method. Calibration cannot produce it (negative
+    # depths are strictly positive), so reject it rather than represent it.
+    if not math.isfinite(tau_repair) or tau_repair <= 0:
+        raise ValueError("segment repair tau_repair must be finite and positive, " f"got {tau_repair}")
+    try:
+        inconsistent = any(float(value) != tau_repair for value in tau_values[1:])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("segment repair requires numeric tau_repair values for every sample") from exc
+    if inconsistent:
+        raise ValueError("segment repair requires one identical tau_repair value for every " "sample in a microbatch")
+    return tau_repair
+
+
+def resolve_segment_repair_batch_tau(
+    tau_values: list[float | None] | tuple[float | None, ...] | None,
+) -> float | None:
+    """Return ``None`` for the inactive reference window, else one valid tau."""
+
+    if tau_values is None:
+        raise ValueError("segment repair requires segment_repair_tau from the segment-gate manager")
+    if not tau_values or all(value is None for value in tau_values):
+        return None
+    return resolve_segment_repair_tau(tau_values)
+
+
+def compute_segment_repair_loss(
+    *,
+    raw_delta_grad: torch.Tensor,
+    advantages_detached: torch.Tensor,
+    tau_repair: float,
+    huber_kappa: float,
+    reduce_tokens: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute the Q3 deep-gap repair objective and additive statistics.
+
+    The trigger is evaluated from detached tensors and is therefore fixed for
+    this forward/backward pass. Only the exact Huber interior keeps gradient:
+
+    ``u = -tau_repair - raw_delta_grad``
+
+    ``H(u) = 0.5 * u**2`` for ``u <= kappa`` and
+    ``H(u) = kappa * (u - 0.5 * kappa)`` otherwise.
+
+    ``reduce_tokens`` is expected to apply the original valid-token mask. Under
+    the component-one fixed-token setup it returns additive token sums; the
+    training loop applies the common ``sum(mask)`` denominator afterwards.
+
+    Returns:
+        ``(huber_sum, trigger_count, excess_sum)``. The coefficient ``lambda``
+        is intentionally applied by the caller so the helper exactly represents
+        the unscaled repair geometry.
+    """
+
+    if raw_delta_grad.ndim != 1 or advantages_detached.ndim != 1:
+        raise ValueError("segment repair inputs must be 1D token tensors")
+    if raw_delta_grad.shape != advantages_detached.shape:
+        raise ValueError("segment repair raw_delta_grad and advantages_detached shapes must match")
+    if not math.isfinite(tau_repair) or tau_repair <= 0:
+        raise ValueError("segment repair tau_repair must be finite and positive, " f"got {tau_repair}")
+    if not math.isfinite(huber_kappa) or huber_kappa <= 0:
+        raise ValueError("segment repair huber_kappa must be finite and positive, " f"got {huber_kappa}")
+
+    delta_detached = raw_delta_grad.detach()
+    advantage = advantages_detached.detach().to(raw_delta_grad.device)
+    trigger = (advantage < 0) & (delta_detached < -tau_repair)
+
+    # The detached condition makes non-triggered objectives and gradients zero.
+    excess = torch.where(
+        trigger,
+        -tau_repair - raw_delta_grad,
+        torch.zeros_like(raw_delta_grad),
+    )
+    huber = torch.where(
+        excess <= huber_kappa,
+        0.5 * excess.square(),
+        huber_kappa * (excess - 0.5 * huber_kappa),
+    )
+    trigger_float = trigger.to(dtype=raw_delta_grad.dtype)
+
+    return (
+        reduce_tokens(huber),
+        reduce_tokens(trigger_float),
+        reduce_tokens(excess.detach()),
+    )
+
+
 def local_gate_statistics(
     analysis: SegmentGateAnalysis,
     accepted_candidate_mask: torch.Tensor,
@@ -1197,8 +1299,25 @@ def config_from_args(args: Any) -> SegmentGateConfig:
     return config
 
 
+def validate_segment_repair_training_args(args: Any) -> None:
+    """Validate the public component-two controls without Megatron dependencies."""
+
+    if not getattr(args, "seg_repair_enable", False):
+        return
+    if not getattr(args, "seg_enable", False):
+        raise ValueError("segment repair requires --seg-enable")
+    repair_coef = float(args.seg_repair_coef)
+    repair_kappa = float(args.seg_repair_huber_kappa)
+    if not math.isfinite(repair_coef) or repair_coef <= 0:
+        raise ValueError("segment repair requires --seg-repair-coef to be finite and positive")
+    if not math.isfinite(repair_kappa) or repair_kappa <= 0:
+        raise ValueError("segment repair requires --seg-repair-huber-kappa to be finite and positive")
+
+
 def validate_segment_gate_training_args(args: Any) -> SegmentGateConfig:
     """Validate execution-mode invariants required by the absolute-risk gate."""
+
+    validate_segment_repair_training_args(args)
 
     if not args.compute_advantages_and_returns:
         raise ValueError(

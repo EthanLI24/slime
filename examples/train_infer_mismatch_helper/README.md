@@ -223,6 +223,83 @@ The main rollout metrics are:
 | `seg_candidate_segments`, `seg_admitted_segments` | Candidate and whole-segment admission counts |
 | `seg_q3_weight_mean` | Mean retained weight over eligible negative-delta tokens |
 
+## Q3 Deep-Gap Repair
+
+The segment gate is multiplicative: it can shrink a harmful gradient, at most
+down to zero, but it can never reverse its direction. In the deep-mismatch
+region the TIS weight $e^{\delta}$ is already near zero, so there is barely any
+harmful push left to shrink and further gating has no leverage — yet those are
+exactly the tokens stuck deepest in the low-probability region. Q3 deep-gap
+repair adds a bounded additive term whose gradient points the other way, so the
+net gradient on those tokens can flip from "keep pushing the probability down"
+to "pull it back".
+
+It applies only in Q3 (negative advantage **and** negative
+`train_logprob - rollout_logprob`), and only below a frozen deep-gap line
+$\tau_r$:
+
+$$
+L_{\text{rep}}(\theta)
+= \frac{\lambda}{N} \sum_{i,t} m_{i,t}\,
+  \mathbf{1}\!\left[\hat{A}_i < 0\right]\,
+  \mathbf{1}\!\left[\delta_{i,t}(\theta) < -\tau_r\right]\,
+  H_\kappa\!\left(-\tau_r - \delta_{i,t}(\theta)\right)
+$$
+
+where $\delta_{i,t}(\theta) = \log \pi_\theta - \text{sg}\left[\log \beta\right]$
+keeps gradient on the learner side only, $H_\kappa$ is the Huber function with
+knee $\kappa$, and $N = \sum m_{i,t}$ is the same fixed valid-token denominator
+the policy loss uses — it does not shrink as the gate down-weights tokens.
+
+Four properties follow:
+
+- **Bounded pull.** The Huber argument is positive only below $-\tau_r$, so the
+  term pulls a token back *to* $-\tau_r$ and no further. The safe region is
+  never forced to match the sampler, which is a rollout engine carrying
+  quantization error rather than a teacher policy worth imitating.
+- **Bounded force.** The per-token recovery force is $\lambda \min(u, \kappa)$
+  with $u = -\tau_r - \delta$, saturating at $\lambda\kappa$. An extremely deep
+  gap cannot produce an exploding gradient. This is why the penalty is Huber and
+  not squared.
+- **Frozen trigger.** $\tau_r$ is calibrated once over the segment gate's
+  reference window (`--seg-quantile-repair` of the reference negative-depth
+  distribution) and then never moves. A per-rollout quantile would instead let a
+  collapse in progress widen its own trigger line.
+- **Fixed trigger set per pass.** The indicator is evaluated from detached
+  tensors, so only the Huber interior is differentiable. This avoids
+  ill-conditioned gradients at the trigger boundary.
+
+The term is additive and deliberately bypasses both the segment weights and
+TIS. Deep tokens still receive the segment weight on their RL term; repair is
+added on top of it, not in place of it. Enabling the gate alone and enabling
+gate plus repair are therefore separately switchable, which is what makes
+"slow down only" and "slow down then push back" a clean paired comparison.
+
+Configuration, on top of the segment-gate flags above:
+
+```bash
+--seg-repair-enable \
+--seg-repair-coef 0.1 \
+--seg-repair-huber-kappa 1.0 \
+--seg-quantile-repair 0.95
+```
+
+`--seg-repair-enable` requires `--seg-enable`. `--seg-repair-coef` is $\lambda$
+(recovery strength relative to the global RL signal) and
+`--seg-repair-huber-kappa` is $\kappa$ (knee and force cap).
+`--seg-quantile-repair` sets $\tau_r$ and is part of the calibration
+fingerprint, so changing it invalidates an existing `--seg-state-path` file.
+
+Repair stays inactive during the reference window, for the same reason the gate
+does: $\tau_r$ is not frozen yet. Its metrics are still reported as zeros there,
+so the series stay continuous and activation reads as a step change.
+
+| Metric | Meaning |
+|---|---|
+| `seg_repair_loss` | The $L_{\text{rep}}$ contribution to the total loss |
+| `seg_repair_trigger_frac` | Fraction of valid tokens receiving repair |
+| `seg_repair_excess_mean` | Mean depth below $-\tau_r$ over triggered tokens |
+
 ## Mismatch Metrics
 
 When rollout log probabilities are available, SLIME automatically tracks comprehensive metrics to monitor training-inference mismatch and importance sampling weights. These metrics help diagnose policy divergence and guide hyperparameter tuning.

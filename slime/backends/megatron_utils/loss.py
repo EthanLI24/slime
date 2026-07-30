@@ -22,7 +22,11 @@ from slime.utils.ppo_utils import (
     get_reinforce_plus_plus_baseline_advantages,
     get_reinforce_plus_plus_returns,
 )
-from slime.utils.segment_gate import apply_segment_pg_weights
+from slime.utils.segment_gate import (
+    apply_segment_pg_weights,
+    compute_segment_repair_loss,
+    resolve_segment_repair_batch_tau,
+)
 from slime.utils.types import RolloutBatch
 
 from .cp_utils import (
@@ -643,6 +647,7 @@ def policy_loss_function(
         are enabled.
     """
     advantages = torch.cat(batch["advantages"], dim=0)
+    fixed_token_reducer = sum_of_sample_mean
     old_log_probs = batch["rollout_log_probs"] if args.use_rollout_logprobs else batch["log_probs"]
 
     response_lengths = batch["response_lengths"]
@@ -797,6 +802,43 @@ def policy_loss_function(
 
         loss = loss + args.kl_loss_coef * kl_loss
 
+    # Q3 deep-gap repair. The detached trigger uses the current forward delta,
+    # while the exact Huber interior remains differentiable. This additive term
+    # intentionally bypasses segment weights and TIS.
+    repair_loss = None
+    repair_trigger_count = None
+    repair_excess_sum = None
+    if args.seg_repair_enable:
+        tau_repair = resolve_segment_repair_batch_tau(batch["segment_repair_tau"])
+        if tau_repair is None:
+            # Reference window: the trigger line is not frozen yet, so the term
+            # contributes exactly nothing. Report zeros anyway (design doc 12:
+            # "参考窗内各轮按基线方式训练，但统计照常记录") so the panels are
+            # continuous and activation reads as a step change rather than a
+            # series appearing from nowhere.
+            zero = torch.zeros((), device=log_probs.device, dtype=torch.float32)
+            repair_loss = zero
+            repair_trigger_count = zero
+            repair_excess_sum = zero
+        else:
+            assert mpu.get_context_parallel_world_size() == 1, "segment repair only supports cp_size==1 for now"
+            if batch["rollout_log_probs"] is None:
+                raise ValueError("segment repair requires rollout_log_probs")
+            rollout_lp = torch.cat(batch["rollout_log_probs"], dim=0).to(
+                device=log_probs.device,
+                dtype=torch.float32,
+            )
+            raw_delta_grad = log_probs.float() - rollout_lp.detach()
+            repair_huber_sum, repair_trigger_count, repair_excess_sum = compute_segment_repair_loss(
+                raw_delta_grad=raw_delta_grad,
+                advantages_detached=advantages,
+                tau_repair=tau_repair,
+                huber_kappa=args.seg_repair_huber_kappa,
+                reduce_tokens=fixed_token_reducer,
+            )
+            repair_loss = args.seg_repair_coef * repair_huber_sum
+            loss = loss + repair_loss
+
     # Safe-region alignment aux loss: pull medium train/rollout mismatch back to 0.
     align_loss = None
     align_frac = None
@@ -835,6 +877,13 @@ def policy_loss_function(
 
     if args.use_kl_loss:
         reported_loss["kl_loss"] = kl_loss.clone().detach()
+
+    if repair_loss is not None:
+        reported_loss["seg_repair_loss"] = repair_loss.clone().detach()
+        reported_loss["seg_repair_trigger_frac"] = repair_trigger_count.clone().detach()
+        # The generic reducer divides this mass and trigger count by the same
+        # valid-token denominator; train_one_step then forms their ratio.
+        reported_loss["seg_repair_excess_mass"] = repair_excess_sum.clone().detach()
 
     if args.get_mismatch_metrics or args.use_tis:
         # Aggregate mismatch/TIS/RS related metrics with the *pre-RS* masks.

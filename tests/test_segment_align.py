@@ -18,6 +18,7 @@ from slime.utils.segment_gate import (  # noqa: E402
     apply_segment_pg_weights,
     build_reference_payload,
     calibrate_segment_gate,
+    compute_segment_repair_loss,
     exact_higher_quantiles,
     load_partial_state,
     load_segment_gate_state,
@@ -27,6 +28,8 @@ from slime.utils.segment_gate import (  # noqa: E402
     partial_shard_dir,
     reconcile_partial_state,
     remove_reference_shards,
+    resolve_segment_repair_batch_tau,
+    resolve_segment_repair_tau,
     save_partial_state,
     save_reference_round_shard,
     save_segment_gate_state,
@@ -34,6 +37,7 @@ from slime.utils.segment_gate import (  # noqa: E402
     validate_final_state_resume,
     validate_partial_shards,
     validate_segment_gate_training_args,
+    validate_segment_repair_training_args,
 )
 
 
@@ -457,6 +461,10 @@ def test_final_state_rejects_checkpoint_before_activation():
 
 def _valid_training_args(**overrides):
     values = {
+        "seg_enable": True,
+        "seg_repair_enable": False,
+        "seg_repair_coef": 0.1,
+        "seg_repair_huber_kappa": 1.0,
         "compute_advantages_and_returns": True,
         "advantage_estimator": "grpo",
         "use_tis": True,
@@ -498,6 +506,126 @@ def test_training_arg_validation_catches_implicit_multi_step_and_missing_advanta
         validate_segment_gate_training_args(_valid_training_args(compute_advantages_and_returns=False))
     with pytest.raises(ValueError, match="tensor_model_parallel_size=1"):
         validate_segment_gate_training_args(_valid_training_args(tensor_model_parallel_size=2))
+
+
+def test_segment_repair_exact_huber_and_bounded_gradient():
+    raw_delta = torch.tensor([-0.75, -1.5, -3.0], requires_grad=True)
+    advantages = torch.full((3,), -1.0)
+
+    huber_sum, trigger_count, excess_sum = compute_segment_repair_loss(
+        raw_delta_grad=raw_delta,
+        advantages_detached=advantages,
+        tau_repair=0.5,
+        huber_kappa=1.0,
+        reduce_tokens=torch.sum,
+    )
+
+    # u = [0.25, 1.0, 2.5], so H = [u^2/2, u^2/2, u-0.5].
+    assert huber_sum.item() == pytest.approx(0.03125 + 0.5 + 2.0)
+    assert trigger_count.item() == 3
+    assert excess_sum.item() == pytest.approx(3.75)
+
+    coef = 0.1
+    (coef * huber_sum).backward()
+    # dL/ddelta is negative, so gradient descent increases delta. Its magnitude
+    # is bounded by lambda * kappa.
+    assert raw_delta.grad.tolist() == pytest.approx([-0.025, -0.1, -0.1])
+
+
+def test_segment_repair_strict_q3_trigger_and_detached_mask():
+    raw_delta = torch.tensor(
+        [0.5, -1.0, -1.0, 0.5, -1.0, -0.5, -0.5001],
+        requires_grad=True,
+    )
+    advantages = torch.tensor([1.0, 1.0, -1.0, -1.0, 0.0, -1.0, -1.0])
+
+    huber_sum, trigger_count, excess_sum = compute_segment_repair_loss(
+        raw_delta_grad=raw_delta,
+        advantages_detached=advantages,
+        tau_repair=0.5,
+        huber_kappa=1.0,
+        reduce_tokens=torch.sum,
+    )
+
+    # Only Q3 tokens strictly below -tau trigger. Q1/Q2/Q4, A==0, and the
+    # exact-boundary token remain untouched.
+    assert trigger_count.item() == 2
+    assert excess_sum.item() == pytest.approx(0.5001)
+    huber_sum.backward()
+    assert raw_delta.grad.tolist() == pytest.approx(
+        [0.0, 0.0, -0.5, 0.0, 0.0, 0.0, -0.0001],
+        abs=1e-6,
+    )
+
+
+def test_segment_repair_uses_original_mask_and_is_additive_to_pg():
+    raw_delta = torch.tensor([-1.0, -2.0, -3.0], requires_grad=True)
+    advantages = torch.full((3,), -1.0)
+    valid_mask = torch.tensor([1.0, 1.0, 0.0])
+
+    def masked_sum(value):
+        return (value * valid_mask).sum()
+
+    huber_sum, trigger_count, excess_sum = compute_segment_repair_loss(
+        raw_delta_grad=raw_delta,
+        advantages_detached=advantages,
+        tau_repair=0.5,
+        huber_kappa=1.0,
+        reduce_tokens=masked_sum,
+    )
+
+    assert trigger_count.item() == 2
+    assert excess_sum.item() == pytest.approx(2.0)
+    assert huber_sum.item() == pytest.approx(0.125 + 1.0)
+
+    pg_loss = torch.tensor([2.0, 3.0, 5.0])
+    segment_weights = torch.tensor([0.1, 0.2, 0.3])
+    tis_weights = torch.tensor([0.5, 1.5, 0.0])
+    pg_term = masked_sum(pg_loss * segment_weights * tis_weights)
+    total = pg_term + 0.1 * huber_sum
+    assert (total - pg_term).item() == pytest.approx(0.1 * huber_sum.item())
+
+
+def test_segment_repair_threshold_and_argument_validation():
+    assert resolve_segment_repair_tau([0.5, 0.5]) == pytest.approx(0.5)
+    with pytest.raises(ValueError, match="active segment-gate calibration"):
+        resolve_segment_repair_tau(None)
+    with pytest.raises(ValueError, match="missing a numeric"):
+        resolve_segment_repair_tau([None])
+    with pytest.raises(ValueError, match="identical tau_repair"):
+        resolve_segment_repair_tau([0.5, 0.6])
+    # tau_repair == 0 would widen the trigger from the deep region to all of Q3.
+    for degenerate_tau in (0.0, -0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite and positive"):
+            resolve_segment_repair_tau([degenerate_tau])
+        with pytest.raises(ValueError, match="finite and positive"):
+            compute_segment_repair_loss(
+                raw_delta_grad=torch.full((2,), -3.0),
+                advantages_detached=torch.full((2,), -1.0),
+                tau_repair=degenerate_tau,
+                huber_kappa=1.0,
+                reduce_tokens=torch.sum,
+            )
+
+    assert resolve_segment_repair_batch_tau([None, None]) is None
+    assert resolve_segment_repair_batch_tau([0.5, 0.5]) == pytest.approx(0.5)
+    with pytest.raises(ValueError, match="segment-gate manager"):
+        resolve_segment_repair_batch_tau(None)
+    with pytest.raises(ValueError, match="numeric tau_repair"):
+        resolve_segment_repair_batch_tau([None, 0.5])
+
+    validate_segment_repair_training_args(_valid_training_args(seg_repair_enable=True))
+    with pytest.raises(ValueError, match="requires --seg-enable"):
+        validate_segment_repair_training_args(_valid_training_args(seg_enable=False, seg_repair_enable=True))
+    with pytest.raises(ValueError, match="seg-repair-coef"):
+        validate_segment_repair_training_args(_valid_training_args(seg_repair_enable=True, seg_repair_coef=0.0))
+    with pytest.raises(ValueError, match="seg-repair-huber-kappa"):
+        validate_segment_repair_training_args(
+            _valid_training_args(
+                seg_repair_enable=True,
+                seg_repair_huber_kappa=float("inf"),
+            )
+        )
 
 
 def _single_sample_mean(mask):
