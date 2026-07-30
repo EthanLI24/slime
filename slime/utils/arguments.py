@@ -15,15 +15,6 @@ from slime.utils.logging_utils import configure_logger
 logger = logging.getLogger(__name__)
 
 
-def _float_or_none(value):
-    """argparse type that accepts a float or a literal 'none'/'null'/'' -> None."""
-    if value is None:
-        return None
-    if isinstance(value, str) and value.strip().lower() in ("none", "null", ""):
-        return None
-    return float(value)
-
-
 def reset_arg(parser, name, **kwargs):
     """
     Reset the default value of a Megatron argument.
@@ -940,15 +931,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Path to a custom reducer function for pg_loss only. When set, pg_loss will use this custom reducer while other metrics (pg_clipfrac, ppo_kl, entropy_loss, etc.) still use the default sum_of_sample_mean. (e.g., examples/Dr.GRPO/custom_reducer.py:get_pg_loss_reducer).",
             )
 
-            # Segment-level gate for train/rollout logprob mismatch.
-            # Splits each response into fixed-length segments and down-weights the
-            # PG loss of segments dominated by negative logprob mismatch (raw_delta).
+            # Absolute-risk segment gate for train/rollout logprob mismatch.
             parser.add_argument(
                 "--seg-enable",
                 action="store_true",
                 default=False,
-                help="Enable segment-level down-weighting of PG loss for bad "
-                "train/rollout logprob-mismatch regions.",
+                help="Enable the reference-calibrated absolute-risk segment gate.",
             )
             parser.add_argument(
                 "--seg-window-size",
@@ -957,48 +945,61 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Segment length (in response tokens) used by the segment gate.",
             )
             parser.add_argument(
-                "--seg-delta-neg",
+                "--seg-state-path",
+                type=str,
+                default=None,
+                help="Optional JSON sidecar for segment-gate calibration. Existing "
+                "state is loaded; a missing file is calibrated and saved; omitting "
+                "the option uses non-resumable in-memory calibration.",
+            )
+            parser.add_argument(
+                "--seg-ref-start-rollout",
+                type=int,
+                default=0,
+                help="First rollout id included in the healthy reference window.",
+            )
+            parser.add_argument(
+                "--seg-ref-rounds",
+                type=int,
+                default=20,
+                help="Number of consecutive baseline rollouts used for reference calibration.",
+            )
+            parser.add_argument(
+                "--seg-fpr",
                 type=float,
-                default=-0.5,
-                help="A segment is 'negative' when its mean raw_delta is below this.",
+                default=0.05,
+                help="Target empirical union false-positive rate for the two segment features.",
             )
             parser.add_argument(
-                "--seg-adv-neg-max",
+                "--seg-quantile-deep",
                 type=float,
-                default=0.0,
-                help="Only segments with mean advantage below this are gated.",
+                default=0.99,
+                help="Reference quantile used to define deep negative token mismatch.",
             )
             parser.add_argument(
-                "--seg-weight-neg",
+                "--seg-quantile-repair",
                 type=float,
-                default=0.3,
-                help="PG-loss weight applied to 'negative' (mildly bad) segments.",
+                default=0.95,
+                help="Frozen reference quantile reserved for a future repair component; "
+                "it does not affect the current gate loss.",
             )
             parser.add_argument(
-                "--seg-delta-severe",
-                type=_float_or_none,
-                default=-1.5,
-                help="A segment is 'severe' when its mean raw_delta is below this. "
-                "Set to None to disable this trigger.",
-            )
-            parser.add_argument(
-                "--seg-delta-bad",
+                "--seg-quantile-full",
                 type=float,
-                default=-6.0,
-                help="Tokens with raw_delta below this count as 'bad' for the " "severe bad-fraction trigger.",
+                default=0.999,
+                help="Reference segment-feature quantile mapped to full gate strength.",
             )
             parser.add_argument(
-                "--seg-bad-fraction",
-                type=_float_or_none,
-                default=0.02,
-                help="A segment is 'severe' when its bad-token fraction exceeds "
-                "this. Set to None to disable this trigger.",
-            )
-            parser.add_argument(
-                "--seg-weight-severe",
+                "--seg-weight-min",
                 type=float,
                 default=0.1,
-                help="PG-loss weight applied to 'severe' segments (overrides neg).",
+                help="Minimum retained PG weight for a fully exceeded eligible segment.",
+            )
+            parser.add_argument(
+                "--seg-budget-max",
+                type=float,
+                default=0.25,
+                help="Maximum fraction of TIS-corrected absolute PG coefficient mass removed per rollout.",
             )
 
             # Safe-region alignment: a light huber aux loss that pulls medium
@@ -1704,6 +1705,12 @@ def slime_validate_args(args):
 
     if args.use_rollout_logprobs:
         assert not args.use_tis, "use_rollout_logprobs and use_tis cannot be set at the same time."
+
+    if args.seg_enable:
+        from slime.utils.segment_gate import validate_segment_gate_training_args
+
+        # Validate execution mode and all knobs even when no state path is used.
+        _ = validate_segment_gate_training_args(args)
 
     if args.get_mismatch_metrics:
         assert (

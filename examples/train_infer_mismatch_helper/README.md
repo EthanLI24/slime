@@ -170,6 +170,59 @@ Reject entire sequence if $\exists t \in T$ such that $\rho_t < C_{\text{veto}}$
 
 *Typical values: $10^{-4}$ to $10^{-6}$*
 
+## Absolute-Risk Segment Gate
+
+The absolute-risk segment gate is an optional GRPO correction for fixed-length
+response segments in which negative advantage and negative
+`train_logprob - rollout_logprob` mismatch would reinforce each other. It
+calibrates empirical thresholds during an initial baseline reference window,
+then continuously down-weights only the negative-delta tokens in triggered
+segments. A rollout-level budget limits the fraction of TIS-corrected absolute
+PG coefficient mass that can be removed.
+
+Minimal configuration:
+
+```bash
+--advantage-estimator grpo \
+--use-tis \
+--calculate-per-token-loss \
+--num-steps-per-rollout 1 \
+--update-weights-interval 1 \
+--tensor-model-parallel-size 1 \
+--seg-enable \
+--seg-window-size 128 \
+--seg-ref-start-rollout 0 \
+--seg-ref-rounds 20 \
+--seg-state-path /path/to/segment-gate.json
+```
+
+`--seg-state-path` is optional. When omitted, reference statistics are kept in
+memory and interruption during the reference window cannot be resumed. When a
+path is supplied, the final calibration is stored in the requested JSON file,
+while incremental reference shards use the adjacent `.partial.pt` manifest and
+`.partial.d` directory. An existing final state is loaded only when the model
+checkpoint starts at or after the configured activation rollout.
+
+The first `--seg-ref-rounds` rollouts starting at
+`--seg-ref-start-rollout` use unit segment weights and only collect reference
+statistics. The gate activates at
+`seg_ref_start_rollout + seg_ref_rounds`. It currently requires standard
+clipped TIS, one optimizer step per rollout, recomputed train log probabilities,
+tensor parallel size 1, and context parallel size 1; custom TIS/RS functions
+are not supported.
+
+The main rollout metrics are:
+
+| Metric | Meaning |
+|---|---|
+| `seg_trigger_frac` | Fraction of eligible segments exceeding either calibrated feature threshold |
+| `seg_x1_trigger_frac`, `seg_x2_trigger_frac` | Per-feature trigger fractions |
+| `seg_pg_mass_removed` | TIS-corrected absolute PG coefficient mass removed by admitted segments |
+| `seg_token_weight_removed` | Secondary token-count-weighted removal fraction |
+| `seg_budget_saturated` | Whether global budget selection was required |
+| `seg_candidate_segments`, `seg_admitted_segments` | Candidate and whole-segment admission counts |
+| `seg_q3_weight_mean` | Mean retained weight over eligible negative-delta tokens |
+
 ## Mismatch Metrics
 
 When rollout log probabilities are available, SLIME automatically tracks comprehensive metrics to monitor training-inference mismatch and importance sampling weights. These metrics help diagnose policy divergence and guide hyperparameter tuning.

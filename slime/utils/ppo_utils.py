@@ -2,7 +2,8 @@
 # and https://github.com/OpenRLHF/OpenRLHF/blob/10c733694ed9fbb78a0a2ff6a05efc7401584d46/openrlhf/trainer/ppo_utils/experience_maker.py
 
 from argparse import Namespace
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Tuple
+
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -146,127 +147,6 @@ def compute_policy_loss(
         pg_losses = clip_pg_losses1
 
     return pg_losses, clipfrac
-
-
-def compute_segment_pg_weight(
-    *,
-    raw_delta_list: List[torch.Tensor],
-    advantages_list: List[torch.Tensor],
-    loss_masks: List[torch.Tensor],
-    window_size: int,
-    delta_neg: float,
-    adv_neg_max: float,
-    weight_neg: float,
-    delta_severe: Optional[float],
-    delta_bad: float,
-    bad_fraction: Optional[float],
-    weight_severe: float,
-) -> Tuple[torch.Tensor, dict]:
-    """Per-segment down-weighting of the PG loss for bad logprob-mismatch regions.
-
-    Each response is split into contiguous segments of ``window_size`` tokens.
-    For every segment, statistics are computed over the mask-valid tokens only:
-
-    - ``seg_delta``: mean ``raw_delta`` (= train logp - rollout logp).
-    - ``seg_adv``: mean advantage.
-    - ``seg_bad_fraction``: fraction of tokens with ``raw_delta < delta_bad``.
-
-    A segment is ``negative`` when ``seg_delta < delta_neg`` and
-    ``seg_adv < adv_neg_max``; it is ``severe`` when (either the severe-delta or
-    the bad-fraction trigger fires) and ``seg_adv < adv_neg_max``. Severe overrides
-    negative. Weights: severe -> ``weight_severe``, negative -> ``weight_neg``,
-    otherwise ``1.0``. Empty (fully masked) segments get weight ``1.0`` and are
-    excluded from the reported fractions.
-
-    Args:
-        raw_delta_list: Per-sample 1D detached ``raw_delta`` tensors.
-        advantages_list: Per-sample 1D advantage tensors.
-        loss_masks: Per-sample 1D response loss masks.
-        window_size: Segment length in response tokens.
-        delta_neg, adv_neg_max, weight_neg: Negative-segment config.
-        delta_severe, delta_bad, bad_fraction, weight_severe: Severe-segment
-            config (``delta_severe`` and ``bad_fraction`` may be None).
-
-    Returns:
-        Tuple of ``(seg_weight, metrics)`` where ``seg_weight`` is the 1D weight
-        tensor concatenated in sample order (same order/length as the ``cat`` of
-        ``pg_loss``), and ``metrics`` holds 0-dim scalar tensors
-        ``seg_neg_frac`` / ``seg_severe_frac`` (fraction of valid segments that are
-        negative / severe).
-    """
-    device = raw_delta_list[0].device if len(raw_delta_list) > 0 else torch.device("cpu")
-
-    weight_chunks = []
-    num_valid_segments = torch.zeros((), device=device)
-    num_neg_segments = torch.zeros((), device=device)
-    num_severe_segments = torch.zeros((), device=device)
-
-    for raw_delta, advantages, loss_mask in zip(raw_delta_list, advantages_list, loss_masks):
-        length = raw_delta.size(0)
-        if length == 0:
-            weight_chunks.append(raw_delta.new_zeros(0))
-            continue
-
-        raw_delta = raw_delta.float()
-        advantages = advantages.float().to(raw_delta.device)
-        mask = loss_mask.float().to(raw_delta.device)
-
-        # Pad up to a whole number of segments, then reshape to [num_seg, window_size].
-        num_seg = (length + window_size - 1) // window_size
-        pad = num_seg * window_size - length
-        if pad > 0:
-            raw_delta_p = F.pad(raw_delta, (0, pad))
-            adv_p = F.pad(advantages, (0, pad))
-            mask_p = F.pad(mask, (0, pad))
-        else:
-            raw_delta_p, adv_p, mask_p = raw_delta, advantages, mask
-        delta_2d = raw_delta_p.view(num_seg, window_size)
-        adv_2d = adv_p.view(num_seg, window_size)
-        mask_2d = mask_p.view(num_seg, window_size)
-
-        count = mask_2d.sum(dim=1)  # [num_seg]
-        denom = torch.clamp_min(count, 1)
-        seg_delta = (delta_2d * mask_2d).sum(dim=1) / denom
-        seg_adv = (adv_2d * mask_2d).sum(dim=1) / denom
-        seg_bad_fraction = ((delta_2d < delta_bad).float() * mask_2d).sum(dim=1) / denom
-
-        valid = count > 0
-        adv_bad = seg_adv < adv_neg_max
-        is_neg = (seg_delta < delta_neg) & adv_bad
-
-        severe_trigger = torch.zeros_like(valid)
-        if delta_severe is not None:
-            severe_trigger = severe_trigger | (seg_delta < delta_severe)
-        if bad_fraction is not None:
-            severe_trigger = severe_trigger | (seg_bad_fraction > bad_fraction)
-        is_severe = severe_trigger & adv_bad
-
-        severe_mask = is_severe & valid
-        neg_mask = is_neg & valid & ~is_severe  # severe overrides neg
-
-        seg_w = torch.ones(num_seg, device=raw_delta.device, dtype=raw_delta.dtype)
-        seg_w = torch.where(neg_mask, seg_w.new_full((), weight_neg), seg_w)
-        seg_w = torch.where(severe_mask, seg_w.new_full((), weight_severe), seg_w)
-
-        # Broadcast per-segment weight back to tokens and trim padding.
-        token_w = seg_w.unsqueeze(1).expand(num_seg, window_size).reshape(-1)[:length]
-        weight_chunks.append(token_w)
-
-        num_valid_segments = num_valid_segments + valid.sum()
-        num_neg_segments = num_neg_segments + neg_mask.sum()
-        num_severe_segments = num_severe_segments + severe_mask.sum()
-
-    if len(weight_chunks) > 0:
-        seg_weight = torch.cat(weight_chunks, dim=0)
-    else:
-        seg_weight = torch.zeros(0, device=device)
-
-    denom_valid = torch.clamp_min(num_valid_segments, 1)
-    metrics = {
-        "seg_neg_frac": num_neg_segments / denom_valid,
-        "seg_severe_frac": num_severe_segments / denom_valid,
-    }
-    return seg_weight, metrics
 
 
 def compute_rollout_align_loss(

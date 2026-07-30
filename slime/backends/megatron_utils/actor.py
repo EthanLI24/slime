@@ -34,6 +34,7 @@ from .data import DataIterator, get_data_iterator, log_perf_data, log_rollout_da
 from .initialize import init, is_megatron_main_rank
 from .loss import compute_advantages_and_returns, get_log_probs_and_entropy, get_values
 from .model import forward_only, initialize_model_and_optimizer, save, train
+from .segment_gate import MegatronSegmentGate
 from .update_weight.common import named_params_and_buffers
 from .update_weight.update_weight_from_distributed import UpdateWeightFromDistributed
 from .update_weight.update_weight_from_tensor import UpdateWeightFromTensor
@@ -156,6 +157,12 @@ class MegatronTrainRayActor(TrainRayActor):
             from slime.utils.misc import load_function
 
             self.rollout_data_postprocess = load_function(self.args.rollout_data_postprocess_path)
+
+        self.segment_gate = (
+            MegatronSegmentGate(self.args, start_rollout_id)
+            if self.args.seg_enable
+            else None
+        )
 
         self.prof.on_init_end()
 
@@ -469,6 +476,13 @@ class MegatronTrainRayActor(TrainRayActor):
 
             if self.rollout_data_postprocess is not None:
                 self.rollout_data_postprocess(self.args, rollout_id, rollout_data)
+
+            if self.segment_gate is not None:
+                self.segment_gate.prepare_rollout(
+                    rollout_id=rollout_id,
+                    rollout_data=rollout_data,
+                    num_steps_per_rollout=len(num_microbatches),
+                )
 
             log_rollout_data(
                 rollout_id,

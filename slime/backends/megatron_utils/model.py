@@ -370,6 +370,7 @@ def train_one_step(
                 "advantages",
                 "returns",
                 "rollout_log_probs",
+                "segment_pg_weights",
                 "max_seq_lens",
                 "teacher_log_probs",
             ],
