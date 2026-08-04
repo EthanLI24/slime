@@ -176,9 +176,10 @@ The absolute-risk segment gate is an optional GRPO correction for fixed-length
 response segments in which negative advantage and negative
 `train_logprob - rollout_logprob` mismatch would reinforce each other. It
 calibrates empirical thresholds during an initial baseline reference window,
-then continuously down-weights only the negative-delta tokens in triggered
-segments. A rollout-level budget limits the fraction of TIS-corrected absolute
-PG coefficient mass that can be removed.
+then continuously down-weights either only the negative-delta tokens (`q3`, the
+default) or every valid token (`whole`) in triggered segments. A rollout-level
+budget limits the fraction of TIS-corrected absolute PG coefficient mass that
+can be removed under the selected scope.
 
 Minimal configuration:
 
@@ -191,6 +192,7 @@ Minimal configuration:
 --tensor-model-parallel-size 1 \
 --seg-enable \
 --seg-window-size 128 \
+--seg-apply-scope q3 \
 --seg-ref-start-rollout 0 \
 --seg-ref-rounds 20 \
 --seg-state-path /path/to/segment-gate.json
@@ -202,6 +204,13 @@ path is supplied, the final calibration is stored in the requested JSON file,
 while incremental reference shards use the adjacent `.partial.pt` manifest and
 `.partial.d` directory. An existing final state is loaded only when the model
 checkpoint starts at or after the configured activation rollout.
+
+`--seg-apply-scope` is a runtime choice and does not change the frozen
+calibration thresholds, so `q3` and `whole` ablation arms may reuse the same
+calibration state. The PG-mass cost and final token weights both follow the
+selected scope: `q3` budgets only eligible negative-delta tokens, while `whole`
+budgets every valid token in admitted segments. Q3 deep-gap repair remains
+strictly Q3-only regardless of this gate scope.
 
 The first `--seg-ref-rounds` rollouts starting at
 `--seg-ref-start-rollout` use unit segment weights and only collect reference
@@ -221,6 +230,7 @@ The main rollout metrics are:
 | `seg_token_weight_removed` | Secondary token-count-weighted removal fraction |
 | `seg_budget_saturated` | Whether global budget selection was required |
 | `seg_candidate_segments`, `seg_admitted_segments` | Candidate and whole-segment admission counts |
+| `seg_applied_weight_mean` | Mean retained weight over the configured Q3/Whole application scope |
 | `seg_q3_weight_mean` | Mean retained weight over eligible negative-delta tokens |
 
 ## Q3 Deep-Gap Repair

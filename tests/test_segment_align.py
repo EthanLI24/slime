@@ -22,6 +22,7 @@ from slime.utils.segment_gate import (  # noqa: E402
     exact_higher_quantiles,
     load_partial_state,
     load_segment_gate_state,
+    local_gate_statistics,
     materialize_segment_weights,
     merge_reference_shards,
     new_partial_state,
@@ -33,6 +34,7 @@ from slime.utils.segment_gate import (  # noqa: E402
     save_partial_state,
     save_reference_round_shard,
     save_segment_gate_state,
+    segment_gate_fingerprint,
     select_budgeted_segments,
     validate_final_state_resume,
     validate_partial_shards,
@@ -44,6 +46,7 @@ from slime.utils.segment_gate import (  # noqa: E402
 def _reference_config(**kwargs):
     defaults = dict(
         window_size=2,
+        apply_scope="q3",
         ref_start_rollout=0,
         ref_rounds=1,
         target_fpr=0.25,
@@ -197,6 +200,76 @@ def test_segment_weight_is_continuous_and_only_applies_to_q3_tokens():
     assert torch.allclose(weights[0], torch.tensor([0.775, 0.775, 1.0, 1.0]))
 
 
+def test_whole_scope_applies_weight_and_budget_cost_to_q3_and_q4_tokens():
+    config = _reference_config(window_size=2, apply_scope="whole", weight_min=0.1)
+    state = {
+        "thresholds": {
+            "tau_deep": 1.0,
+            "x1": {
+                "theta_ref": 0.0,
+                "theta_full": 1.0,
+                "active": True,
+            },
+            "x2": {
+                "theta_ref": 0.0,
+                "theta_full": 0.0,
+                "active": False,
+            },
+        }
+    }
+    raw_delta = [torch.tensor([-2.0, 1.0])]
+    advantages = [torch.full((2,), -1.0)]
+    masks = [torch.ones(2)]
+    analysis = analyze_segment_gate(
+        raw_delta_list=raw_delta,
+        advantages_list=advantages,
+        loss_masks=masks,
+        state=state,
+        config=config,
+        tis_clip_low=0.2,
+        tis_clip_high=2.0,
+        dp_rank=0,
+    )
+    weights = materialize_segment_weights(
+        raw_delta_list=raw_delta,
+        loss_masks=masks,
+        analysis=analysis,
+        accepted_candidate_mask=torch.ones(analysis.num_candidates, dtype=torch.bool),
+    )
+
+    # x1=0.5 -> e=0.5 -> weight=0.55. Whole scope applies the same segment
+    # weight to the negative-delta Q3 token and positive-delta Q4 token.
+    expected_tis = torch.exp(raw_delta[0]).clamp(min=0.2, max=2.0)
+    assert analysis.apply_scope == "whole"
+    assert analysis.q3_tokens == 1
+    assert analysis.applied_tokens == 2
+    assert torch.allclose(weights[0], torch.tensor([0.55, 0.55]))
+    assert analysis.candidate_stats[0, 1].item() == pytest.approx((1.0 - 0.55) * expected_tis.sum().item())
+    assert analysis.candidate_stats[0, 2].item() == pytest.approx((1.0 - 0.55) * 2)
+    assert analysis.candidate_stats[0, 3].item() == pytest.approx(1.0 - 0.55)
+    accepted = select_budgeted_segments(
+        candidate_keys=analysis.candidate_keys,
+        candidate_e=analysis.candidate_stats[:, 0],
+        candidate_pg_cost=analysis.candidate_stats[:, 1],
+        denominator=analysis.denominator,
+        budget_max=0.25,
+    )
+    assert not accepted.any()
+
+    statistics = local_gate_statistics(
+        analysis,
+        torch.ones(analysis.num_candidates, dtype=torch.bool),
+    )
+    assert statistics["applied_weight_sum"] / statistics["applied_tokens"] == pytest.approx(0.55)
+    assert statistics["q3_weight_sum"] / statistics["q3_tokens"] == pytest.approx(0.55)
+
+
+def test_apply_scope_does_not_change_reference_calibration_fingerprint():
+    q3_config = _reference_config(apply_scope="q3")
+    whole_config = replace(q3_config, apply_scope="whole")
+    assert segment_gate_fingerprint(q3_config) == segment_gate_fingerprint(whole_config)
+
+
 def test_positive_advantage_and_fully_masked_segments_are_not_gated():
     config = _reference_config(window_size=2)
     _, state, _ = _calibrated_state()
@@ -321,7 +394,7 @@ def test_vectorized_runtime_matches_scalar_segment_oracle():
             pg_cost = ((1.0 - weight) * tis[start:end] * q3).sum().item()
             token_removed = ((1.0 - weight) * q3.sum()).item()
             expected_keys.append([3, sample_index, segment_index])
-            expected_stats.append([e, pg_cost, token_removed])
+            expected_stats.append([e, pg_cost, token_removed, token_removed])
             expected_weights[sample_index][start:end][q3] = weight
 
     assert analysis.candidate_keys.tolist() == expected_keys
@@ -482,6 +555,7 @@ def _valid_training_args(**overrides):
         "context_parallel_size": 1,
         "tensor_model_parallel_size": 1,
         "seg_window_size": 128,
+        "seg_apply_scope": "q3",
         "seg_ref_start_rollout": 0,
         "seg_ref_rounds": 20,
         "seg_fpr": 0.05,
@@ -506,6 +580,8 @@ def test_training_arg_validation_catches_implicit_multi_step_and_missing_advanta
         validate_segment_gate_training_args(_valid_training_args(compute_advantages_and_returns=False))
     with pytest.raises(ValueError, match="tensor_model_parallel_size=1"):
         validate_segment_gate_training_args(_valid_training_args(tensor_model_parallel_size=2))
+    with pytest.raises(ValueError, match="apply_scope"):
+        validate_segment_gate_training_args(_valid_training_args(seg_apply_scope="random"))
 
 
 def test_segment_repair_exact_huber_and_bounded_gradient():

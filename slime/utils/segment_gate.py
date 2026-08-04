@@ -25,6 +25,7 @@ import torch.nn.functional as F
 SEGMENT_GATE_SCHEMA_VERSION = 1
 SEGMENT_GATE_PARTIAL_SCHEMA_VERSION = 2
 SEGMENT_GATE_ALGORITHM = "absolute_risk_segment_gate_v1"
+SEGMENT_GATE_APPLY_SCOPES = frozenset({"q3", "whole"})
 QUANTILE_INTERPOLATION = "higher"
 REFERENCE_TENSOR_FIELDS = {
     "all_negative_depths": torch.float32,
@@ -38,6 +39,7 @@ REFERENCE_TENSOR_FIELDS = {
 @dataclass(frozen=True)
 class SegmentGateConfig:
     window_size: int = 128
+    apply_scope: str = "q3"
     ref_start_rollout: int = 0
     ref_rounds: int = 20
     target_fpr: float = 0.05
@@ -54,6 +56,11 @@ class SegmentGateConfig:
     def validate(self) -> None:
         if self.window_size <= 0:
             raise ValueError("absolute-risk segment gate window_size must be positive")
+        if self.apply_scope not in SEGMENT_GATE_APPLY_SCOPES:
+            raise ValueError(
+                "absolute-risk segment gate apply_scope must be one of "
+                f"{sorted(SEGMENT_GATE_APPLY_SCOPES)}, got {self.apply_scope!r}"
+            )
         if self.ref_start_rollout < 0:
             raise ValueError("absolute-risk segment gate ref_start_rollout must be non-negative")
         if self.ref_rounds <= 0:
@@ -812,11 +819,13 @@ class SegmentGateAnalysis:
     sample_num_segments: list[int]
     sample_lengths: list[int]
     window_size: int
+    apply_scope: str
     total_segments: int
     denominator: float
     proposed_pg_cost: float
     valid_tokens: float
     q3_tokens: float
+    applied_tokens: float
     eligible_segments: float
     x1_triggered_segments: float
     x2_triggered_segments: float
@@ -870,6 +879,7 @@ def analyze_segment_gate(
     proposed_costs: list[torch.Tensor] = []
     valid_token_counts: list[torch.Tensor] = []
     q3_token_counts: list[torch.Tensor] = []
+    applied_token_counts: list[torch.Tensor] = []
     eligible_counts: list[torch.Tensor] = []
     x1_trigger_counts: list[torch.Tensor] = []
     x2_trigger_counts: list[torch.Tensor] = []
@@ -942,10 +952,13 @@ def analyze_segment_gate(
 
         weight = 1.0 - (1.0 - config.weight_min) * exceedance.clamp(min=0, max=1)
         q3_mask = eligible.unsqueeze(1) & mask_2d & (delta_2d < 0)
+        applied_mask = q3_mask if config.apply_scope == "q3" else eligible.unsqueeze(1) & mask_2d
         q3_token_counts.append(q3_mask.sum())
-        pg_base = (tis_2d * advantage_2d.abs() * q3_mask).sum(dim=1)
+        applied_token_counts.append(applied_mask.sum())
+        pg_base = (tis_2d * advantage_2d.abs() * applied_mask).sum(dim=1)
         pg_cost = (1.0 - weight) * pg_base
-        token_removed = (1.0 - weight) * q3_mask.sum(dim=1)
+        token_removed = (1.0 - weight) * applied_mask.sum(dim=1)
+        q3_token_removed = (1.0 - weight) * q3_mask.sum(dim=1)
         proposed_costs.append(pg_cost[triggered].sum())
 
         segment_indices = torch.arange(
@@ -971,6 +984,7 @@ def analyze_segment_gate(
                         exceedance[triggered],
                         pg_cost[triggered],
                         token_removed[triggered],
+                        q3_token_removed[triggered],
                     ],
                     dim=1,
                 )
@@ -987,7 +1001,7 @@ def analyze_segment_gate(
         candidate_weights_device = torch.cat(candidate_weights, dim=0)
     else:
         candidate_keys_cpu = torch.empty((0, 3), dtype=torch.int64)
-        candidate_stats_cpu = torch.empty((0, 3), dtype=torch.float64)
+        candidate_stats_cpu = torch.empty((0, 4), dtype=torch.float64)
         candidate_flat_indices_device = torch.empty(0, device=device, dtype=torch.int64)
         candidate_weights_device = torch.empty(0, device=device, dtype=torch.float32)
 
@@ -1000,6 +1014,7 @@ def analyze_segment_gate(
                 _sum_scalars(proposed_costs, device),
                 _sum_scalars(valid_token_counts, device),
                 _sum_scalars(q3_token_counts, device),
+                _sum_scalars(applied_token_counts, device),
                 _sum_scalars(eligible_counts, device),
                 _sum_scalars(x1_trigger_counts, device),
                 _sum_scalars(x2_trigger_counts, device),
@@ -1015,6 +1030,7 @@ def analyze_segment_gate(
         proposed_cost_value,
         valid_tokens_value,
         q3_tokens_value,
+        applied_tokens_value,
         eligible_segments_value,
         x1_triggered_value,
         x2_triggered_value,
@@ -1031,11 +1047,13 @@ def analyze_segment_gate(
         sample_num_segments=sample_num_segments,
         sample_lengths=sample_lengths,
         window_size=config.window_size,
+        apply_scope=config.apply_scope,
         total_segments=total_segments,
         denominator=denominator_value,
         proposed_pg_cost=proposed_cost_value,
         valid_tokens=valid_tokens_value,
         q3_tokens=q3_tokens_value,
+        applied_tokens=applied_tokens_value,
         eligible_segments=eligible_segments_value,
         x1_triggered_segments=x1_triggered_value,
         x2_triggered_segments=x2_triggered_value,
@@ -1098,7 +1116,7 @@ def materialize_segment_weights(
     analysis: SegmentGateAnalysis,
     accepted_candidate_mask: torch.Tensor,
 ) -> list[torch.Tensor]:
-    """Vectorize accepted segment weights back to per-token Q3 weights."""
+    """Vectorize accepted segment weights back to the configured token scope."""
 
     if len(raw_delta_list) != len(loss_masks):
         raise ValueError("raw_delta_list and loss_masks must have equal lengths")
@@ -1127,7 +1145,8 @@ def materialize_segment_weights(
         segment_offset = analysis.sample_segment_offsets[sample_index]
         segment_weights = flat_segment_weights[segment_offset : segment_offset + num_segments]
         token_weights = segment_weights.unsqueeze(1).expand(num_segments, analysis.window_size).reshape(-1)[:length]
-        apply_mask = (raw_delta < 0) & (loss_mask.to(raw_delta.device) > 0)
+        valid_mask = loss_mask.to(raw_delta.device) > 0
+        apply_mask = (raw_delta < 0) & valid_mask if analysis.apply_scope == "q3" else valid_mask
         weights.append(
             torch.where(
                 apply_mask,
@@ -1263,6 +1282,7 @@ def local_gate_statistics(
     accepted_mask = accepted_candidate_mask.to(device="cpu", dtype=torch.bool)
     actual_pg_cost = float(analysis.candidate_stats[accepted_mask, 1].sum().item())
     actual_token_removed = float(analysis.candidate_stats[accepted_mask, 2].sum().item())
+    actual_q3_token_removed = float(analysis.candidate_stats[accepted_mask, 3].sum().item())
     candidate_count = float(analysis.num_candidates)
     admitted_count = float(accepted_mask.sum().item())
     return {
@@ -1277,8 +1297,10 @@ def local_gate_statistics(
         "actual_pg_cost": actual_pg_cost,
         "valid_tokens": analysis.valid_tokens,
         "actual_token_removed": actual_token_removed,
+        "applied_tokens": analysis.applied_tokens,
+        "applied_weight_sum": analysis.applied_tokens - actual_token_removed,
         "q3_tokens": analysis.q3_tokens,
-        "q3_weight_sum": analysis.q3_tokens - actual_token_removed,
+        "q3_weight_sum": analysis.q3_tokens - actual_q3_token_removed,
         "admitted_segments": admitted_count,
     }
 
@@ -1286,6 +1308,7 @@ def local_gate_statistics(
 def config_from_args(args: Any) -> SegmentGateConfig:
     config = SegmentGateConfig(
         window_size=args.seg_window_size,
+        apply_scope=args.seg_apply_scope,
         ref_start_rollout=args.seg_ref_start_rollout,
         ref_rounds=args.seg_ref_rounds,
         target_fpr=args.seg_fpr,

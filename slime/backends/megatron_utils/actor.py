@@ -94,7 +94,9 @@ class MegatronTrainRayActor(TrainRayActor):
             args, role
         )
 
-        start_rollout_id = loaded_rollout_id + 1
+        start_rollout_id = (
+            self.args.start_rollout_id if self.args.start_rollout_id is not None else loaded_rollout_id + 1
+        )
 
         if role == "critic":
             if self.args.offload_train:
@@ -145,6 +147,10 @@ class MegatronTrainRayActor(TrainRayActor):
         # empty cache after initialization
         clear_memory()
 
+        # Segment Gate bootstrap queries Megatron parallel ranks, so it must
+        # run before offload destroys the reloadable NCCL process groups.
+        self.segment_gate = MegatronSegmentGate(self.args, start_rollout_id) if self.args.seg_enable else None
+
         if self.args.offload_train:
             # recover to actor in the end.
             self._switch_model("actor")
@@ -157,12 +163,6 @@ class MegatronTrainRayActor(TrainRayActor):
             from slime.utils.misc import load_function
 
             self.rollout_data_postprocess = load_function(self.args.rollout_data_postprocess_path)
-
-        self.segment_gate = (
-            MegatronSegmentGate(self.args, start_rollout_id)
-            if self.args.seg_enable
-            else None
-        )
 
         self.prof.on_init_end()
 

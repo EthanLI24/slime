@@ -945,6 +945,15 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Segment length (in response tokens) used by the segment gate.",
             )
             parser.add_argument(
+                "--seg-apply-scope",
+                type=str,
+                choices=["q3", "whole"],
+                default="q3",
+                help="Token partition down-weighted inside admitted segments: "
+                "'q3' applies only to negative-delta tokens; 'whole' applies "
+                "to every valid token in the segment.",
+            )
+            parser.add_argument(
                 "--seg-state-path",
                 type=str,
                 default=None,

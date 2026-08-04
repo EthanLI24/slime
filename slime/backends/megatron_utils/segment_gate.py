@@ -399,6 +399,8 @@ class MegatronSegmentGate:
             "actual_pg_cost",
             "valid_tokens",
             "actual_token_removed",
+            "applied_tokens",
+            "applied_weight_sum",
             "q3_tokens",
             "q3_weight_sum",
             "admitted_segments",
@@ -420,6 +422,7 @@ class MegatronSegmentGate:
         candidates = global_values["candidate_segments"]
         pg_denominator = global_values["pg_denominator"]
         valid_tokens = max(global_values["valid_tokens"], 1.0)
+        applied_tokens = global_values["applied_tokens"]
         q3_tokens = global_values["q3_tokens"]
         return {
             "seg_trigger_frac": candidates / eligible,
@@ -432,6 +435,9 @@ class MegatronSegmentGate:
             "seg_budget_saturated": float(budget_saturated),
             "seg_candidate_segments": candidates,
             "seg_admitted_segments": global_values["admitted_segments"],
+            "seg_applied_weight_mean": (
+                global_values["applied_weight_sum"] / applied_tokens if applied_tokens > 0 else 1.0
+            ),
             "seg_q3_weight_mean": (global_values["q3_weight_sum"] / q3_tokens if q3_tokens > 0 else 1.0),
         }
 

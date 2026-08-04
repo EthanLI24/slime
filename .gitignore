@@ -193,3 +193,5 @@ glm/
 _examples_synced/
 .env
 .DS_Store
+scripts/segments/a3.sh
+scripts/segments/a4.sh
