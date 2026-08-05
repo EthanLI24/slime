@@ -4,7 +4,9 @@ These are pure-torch tests (no Megatron / no cluster). They are skipped when
 torch is unavailable.
 """
 
+import json
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -20,12 +22,14 @@ from slime.utils.segment_gate import (  # noqa: E402
     calibrate_segment_gate,
     compute_segment_repair_loss,
     exact_higher_quantiles,
+    load_fixed_segment_gate_policy,
     load_partial_state,
     load_segment_gate_state,
     local_gate_statistics,
     materialize_segment_weights,
     merge_reference_shards,
     new_partial_state,
+    parse_fixed_segment_gate_policy,
     partial_shard_dir,
     reconcile_partial_state,
     remove_reference_shards,
@@ -35,12 +39,42 @@ from slime.utils.segment_gate import (  # noqa: E402
     save_reference_round_shard,
     save_segment_gate_state,
     segment_gate_fingerprint,
+    segment_gate_is_active,
     select_budgeted_segments,
+    snapshot_fixed_segment_gate_policy,
     validate_final_state_resume,
     validate_partial_shards,
     validate_segment_gate_training_args,
     validate_segment_repair_training_args,
 )
+
+
+def _fixed_policy_payload(*, apply_scope="q3", activation_rollout=75, weight_min=0.1):
+    return {
+        "schema_version": 1,
+        "algorithm": "absolute_risk_segment_gate_v1",
+        "delta_definition": "old_train_logprob_minus_rollout_logprob",
+        "window_size": 128,
+        "activation_rollout": activation_rollout,
+        "apply_scope": apply_scope,
+        "weight_min": weight_min,
+        "budget_max": 0.25,
+        "thresholds": {
+            "tau_deep": 1.459674596786499,
+            "tau_repair": 0.5251059532165527,
+            "x1": {
+                "active": True,
+                "theta_ref": 0.07388893514871597,
+                "theta_full": 0.17912808060646057,
+            },
+            "x2": {
+                "active": True,
+                "theta_ref": 0.0234375,
+                "theta_full": 0.046875,
+            },
+        },
+        "provenance": {"source": "unit test"},
+    }
 
 
 def _reference_config(**kwargs):
@@ -76,6 +110,179 @@ def _calibrated_state():
         config=config,
     )
     return config, state, payload
+
+
+def test_fixed_policy_loads_all_runtime_controls_and_has_independent_activation(tmp_path):
+    policy_path = tmp_path / "fixed.json"
+    policy_path.write_text(json.dumps(_fixed_policy_payload(apply_scope="whole")), encoding="utf-8")
+
+    policy = load_fixed_segment_gate_policy(policy_path)
+
+    assert policy.config.mode == "fixed"
+    assert policy.config.window_size == 128
+    assert policy.config.apply_scope == "whole"
+    assert policy.config.weight_min == pytest.approx(0.1)
+    assert policy.config.budget_max == pytest.approx(0.25)
+    assert policy.config.activation_rollout == 75
+    assert policy.state["thresholds"]["tau_deep"] == pytest.approx(1.459674596786499)
+    assert not segment_gate_is_active(policy.config, 74)
+    assert segment_gate_is_active(policy.config, 75)
+    assert segment_gate_is_active(policy.config, 100)
+
+
+def test_fixed_policy_fingerprint_tracks_behavior_but_not_provenance():
+    base = _fixed_policy_payload()
+    changed_provenance = _fixed_policy_payload()
+    changed_provenance["provenance"] = {"source": "different pilot"}
+    changed_scope = _fixed_policy_payload(apply_scope="whole")
+    changed_weight = _fixed_policy_payload(weight_min=0.3)
+
+    base_policy = parse_fixed_segment_gate_policy(base)
+    assert parse_fixed_segment_gate_policy(changed_provenance).fingerprint == base_policy.fingerprint
+    assert parse_fixed_segment_gate_policy(changed_scope).fingerprint != base_policy.fingerprint
+    assert parse_fixed_segment_gate_policy(changed_weight).fingerprint != base_policy.fingerprint
+
+
+def test_fixed_policy_snapshot_keeps_multiple_debug_configs_without_blocking(tmp_path):
+    first = parse_fixed_segment_gate_policy(_fixed_policy_payload())
+    second = parse_fixed_segment_gate_policy(_fixed_policy_payload(weight_min=0.3))
+
+    first_path, first_existing = snapshot_fixed_segment_gate_policy(tmp_path, first)
+    second_path, second_existing = snapshot_fixed_segment_gate_policy(tmp_path, second)
+
+    assert first_existing == []
+    assert first_path.exists()
+    assert second_path.exists()
+    assert second_existing == [first_path]
+    assert load_fixed_segment_gate_policy(first_path).fingerprint == first.fingerprint
+    assert load_fixed_segment_gate_policy(second_path).fingerprint == second.fingerprint
+
+
+def test_fixed_policy_is_numerically_equivalent_to_the_same_manual_gate_state():
+    payload = _fixed_policy_payload(weight_min=0.1)
+    payload["window_size"] = 4
+    payload["thresholds"] = {
+        "tau_deep": 1.0,
+        "tau_repair": 0.5,
+        "x1": {"active": True, "theta_ref": 0.5, "theta_full": 1.5},
+        "x2": {"active": False, "theta_ref": 0.0, "theta_full": 0.0},
+    }
+    policy = parse_fixed_segment_gate_policy(payload)
+    manual_config = _reference_config(window_size=4, apply_scope="q3", weight_min=0.1)
+    manual_state = {"thresholds": payload["thresholds"]}
+    raw_delta = [torch.tensor([-2.0, -2.0, 0.5, 0.5])]
+    advantages = [torch.full((4,), -1.0)]
+    masks = [torch.ones(4)]
+
+    def analyze(config, state):
+        return analyze_segment_gate(
+            raw_delta_list=raw_delta,
+            advantages_list=advantages,
+            loss_masks=masks,
+            state=state,
+            config=config,
+            tis_clip_low=0.0,
+            tis_clip_high=2.0,
+            dp_rank=0,
+        )
+
+    fixed_analysis = analyze(policy.config, policy.state)
+    manual_analysis = analyze(manual_config, manual_state)
+    assert torch.equal(fixed_analysis.candidate_keys, manual_analysis.candidate_keys)
+    assert torch.equal(fixed_analysis.candidate_flat_indices, manual_analysis.candidate_flat_indices)
+    assert torch.allclose(fixed_analysis.candidate_stats, manual_analysis.candidate_stats)
+    assert torch.allclose(fixed_analysis.candidate_weights, manual_analysis.candidate_weights)
+    assert fixed_analysis.denominator == pytest.approx(manual_analysis.denominator)
+    assert fixed_analysis.proposed_pg_cost == pytest.approx(manual_analysis.proposed_pg_cost)
+
+    fixed_accepted = select_budgeted_segments(
+        candidate_keys=fixed_analysis.candidate_keys,
+        candidate_e=fixed_analysis.candidate_stats[:, 0],
+        candidate_pg_cost=fixed_analysis.candidate_stats[:, 1],
+        denominator=fixed_analysis.denominator,
+        budget_max=policy.config.budget_max,
+    )
+    manual_accepted = select_budgeted_segments(
+        candidate_keys=manual_analysis.candidate_keys,
+        candidate_e=manual_analysis.candidate_stats[:, 0],
+        candidate_pg_cost=manual_analysis.candidate_stats[:, 1],
+        denominator=manual_analysis.denominator,
+        budget_max=manual_config.budget_max,
+    )
+    assert torch.equal(fixed_accepted, manual_accepted)
+
+    fixed_weights = materialize_segment_weights(
+        raw_delta_list=raw_delta,
+        loss_masks=masks,
+        analysis=fixed_analysis,
+        accepted_candidate_mask=fixed_accepted,
+    )
+    manual_weights = materialize_segment_weights(
+        raw_delta_list=raw_delta,
+        loss_masks=masks,
+        analysis=manual_analysis,
+        accepted_candidate_mask=manual_accepted,
+    )
+    assert torch.equal(fixed_weights[0], manual_weights[0])
+    assert local_gate_statistics(fixed_analysis, fixed_accepted) == local_gate_statistics(
+        manual_analysis, manual_accepted
+    )
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (lambda payload: payload.update(schema_version=2), "schema"),
+        (lambda payload: payload.update(delta_definition="current_minus_rollout"), "delta_definition"),
+        (lambda payload: payload.update(apply_scope="random"), "apply_scope"),
+        (lambda payload: payload.update(weight_min=float("nan")), "finite"),
+        (lambda payload: payload.update(budget_max=1.1), "budget_max"),
+        (lambda payload: payload.update(activation_rollout=-1), "activation_rollout"),
+        (
+            lambda payload: payload["thresholds"].update(tau_deep=0.5, tau_repair=0.5),
+            "tau_deep must be greater",
+        ),
+        (
+            lambda payload: payload["thresholds"]["x1"].update(theta_full=0.01),
+            "theta_full > theta_ref",
+        ),
+        (
+            lambda payload: (
+                payload["thresholds"]["x1"].update(active=False),
+                payload["thresholds"]["x2"].update(active=False),
+            ),
+            "at least one active",
+        ),
+    ],
+)
+def test_fixed_policy_rejects_invalid_behavior_fields(mutate, message):
+    payload = _fixed_policy_payload()
+    mutate(payload)
+    with pytest.raises(ValueError, match=message):
+        parse_fixed_segment_gate_policy(payload)
+
+
+def test_fixed_policy_and_calibration_state_are_not_interchangeable(tmp_path):
+    config, state, _ = _calibrated_state()
+    calibration_path = tmp_path / "calibration.json"
+    fixed_path = tmp_path / "fixed.json"
+    save_segment_gate_state(calibration_path, state)
+    fixed_path.write_text(json.dumps(_fixed_policy_payload()), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="unknown fields"):
+        load_fixed_segment_gate_policy(calibration_path)
+    with pytest.raises(ValueError, match="fingerprint"):
+        load_segment_gate_state(fixed_path, config)
+
+
+def test_checked_in_a3_fixed_policies_differ_only_by_apply_scope():
+    policy_dir = Path(__file__).resolve().parents[1] / "scripts" / "segments" / "configs"
+    whole = json.loads((policy_dir / "a3-whole.fixed.json").read_text(encoding="utf-8"))
+    vanilla = json.loads((policy_dir / "a3-vanilla.fixed.json").read_text(encoding="utf-8"))
+
+    assert whole.pop("apply_scope") == "whole"
+    assert vanilla.pop("apply_scope") == "q3"
+    assert whole == vanilla
 
 
 def test_reference_payload_respects_masks_tail_segments_and_advantage():
@@ -554,6 +761,8 @@ def _valid_training_args(**overrides):
         "global_batch_size": 16,
         "context_parallel_size": 1,
         "tensor_model_parallel_size": 1,
+        "seg_mode": "calibrate",
+        "seg_config_path": None,
         "seg_window_size": 128,
         "seg_apply_scope": "q3",
         "seg_ref_start_rollout": 0,
@@ -582,6 +791,38 @@ def test_training_arg_validation_catches_implicit_multi_step_and_missing_advanta
         validate_segment_gate_training_args(_valid_training_args(tensor_model_parallel_size=2))
     with pytest.raises(ValueError, match="apply_scope"):
         validate_segment_gate_training_args(_valid_training_args(seg_apply_scope="random"))
+
+
+def test_training_arg_validation_loads_fixed_mode_from_unified_path(tmp_path):
+    fixed_path = tmp_path / "fixed.json"
+    fixed_path.write_text(json.dumps(_fixed_policy_payload(apply_scope="whole")), encoding="utf-8")
+
+    config = validate_segment_gate_training_args(
+        _valid_training_args(seg_mode="fixed", seg_config_path=str(fixed_path))
+    )
+    assert config.mode == "fixed"
+    assert config.apply_scope == "whole"
+    assert config.activation_rollout == 75
+
+    with pytest.raises(ValueError, match="requires --seg-config-path"):
+        validate_segment_gate_training_args(_valid_training_args(seg_mode="fixed"))
+
+
+def test_training_arg_validation_rejects_mode_and_file_type_mismatch(tmp_path):
+    config, state, _ = _calibrated_state()
+    calibration_path = tmp_path / "calibration.json"
+    fixed_path = tmp_path / "fixed.json"
+    save_segment_gate_state(calibration_path, state)
+    fixed_path.write_text(json.dumps(_fixed_policy_payload()), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="fingerprint"):
+        validate_segment_gate_training_args(
+            _valid_training_args(seg_mode="calibrate", seg_config_path=str(fixed_path))
+        )
+    with pytest.raises(ValueError, match="unknown fields"):
+        validate_segment_gate_training_args(
+            _valid_training_args(seg_mode="fixed", seg_config_path=str(calibration_path))
+        )
 
 
 def test_segment_repair_exact_huber_and_bounded_gradient():

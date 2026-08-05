@@ -195,3 +195,10 @@ _examples_synced/
 .DS_Store
 scripts/segments/a3.sh
 scripts/segments/a4.sh
+scripts/segments/a0.sh
+scripts/segments/a1.sh
+scripts/segments/a3-vanilla.sh
+scripts/segments/a3-whole.sh
+scripts/segments/configs/a3-vanilla.fixed.json
+scripts/segments/configs/a3-whole.fixed.json
+tools/convert_hf_to_nvfp4.py

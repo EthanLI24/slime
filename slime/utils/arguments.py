@@ -954,12 +954,20 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "to every valid token in the segment.",
             )
             parser.add_argument(
-                "--seg-state-path",
+                "--seg-mode",
+                type=str,
+                choices=["calibrate", "fixed"],
+                default="calibrate",
+                help="Segment-gate configuration mode. 'calibrate' collects or "
+                "loads calibration state; 'fixed' loads a complete policy JSON.",
+            )
+            parser.add_argument(
+                "--seg-config-path",
                 type=str,
                 default=None,
-                help="Optional JSON sidecar for segment-gate calibration. Existing "
-                "state is loaded; a missing file is calibrated and saved; omitting "
-                "the option uses non-resumable in-memory calibration.",
+                help="Unified segment-gate JSON path. In calibrate mode, an existing "
+                "final state is loaded and a missing path is populated by calibration; "
+                "in fixed mode, the path must contain a complete fixed policy.",
             )
             parser.add_argument(
                 "--seg-ref-start-rollout",
@@ -1740,7 +1748,7 @@ def slime_validate_args(args):
     if args.seg_enable:
         from slime.utils.segment_gate import validate_segment_gate_training_args
 
-        # Validate execution mode and all knobs even when no state path is used.
+        # Validate execution mode and all knobs even when calibration is memory-only.
         _ = validate_segment_gate_training_args(args)
 
     if args.get_mismatch_metrics:

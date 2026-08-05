@@ -12,12 +12,14 @@ from megatron.core import mpu
 
 from slime.utils.distributed_utils import get_gloo_group
 from slime.utils.segment_gate import (
+    FixedSegmentGatePolicy,
     SegmentGateAnalysis,
     SegmentGateConfig,
     analyze_segment_gate,
     build_reference_payload,
     calibrate_segment_gate,
     config_from_args,
+    load_fixed_segment_gate_policy,
     load_partial_state,
     load_segment_gate_state,
     local_gate_statistics,
@@ -25,6 +27,7 @@ from slime.utils.segment_gate import (
     merge_reference_payloads,
     merge_reference_shards,
     new_partial_state,
+    parse_fixed_segment_gate_policy,
     partial_state_path,
     reconcile_partial_state,
     remove_reference_shards,
@@ -32,7 +35,9 @@ from slime.utils.segment_gate import (
     save_partial_state,
     save_reference_round_shard,
     save_segment_gate_state,
+    segment_gate_is_active,
     select_budgeted_segments,
+    snapshot_fixed_segment_gate_policy,
     validate_final_state_resume,
     validate_partial_shards,
 )
@@ -46,13 +51,16 @@ class MegatronSegmentGate:
 
     def __init__(self, args: Any, start_rollout_id: int):
         self.args = args
+        self.mode = args.seg_mode
         self.config: SegmentGateConfig = config_from_args(args)
         if mpu.get_context_parallel_world_size() != 1:
             raise ValueError("absolute-risk segment gate currently requires cp_size==1")
         if mpu.get_tensor_model_parallel_world_size() != 1:
             raise ValueError("absolute-risk segment gate currently requires tp_size==1")
-        self.state_path = Path(args.seg_state_path) if args.seg_state_path is not None else None
-        self.partial_path = partial_state_path(self.state_path) if self.state_path is not None else None
+        self.config_path = Path(args.seg_config_path) if args.seg_config_path is not None else None
+        self.partial_path = (
+            partial_state_path(self.config_path) if self.mode == "calibrate" and self.config_path is not None else None
+        )
         self._is_last_stage = mpu.is_pipeline_last_stage()
         self._is_reference_worker = self._is_last_stage
         self._is_coordinator = (
@@ -62,6 +70,7 @@ class MegatronSegmentGate:
         self._partial: dict[str, Any] | None = None
         self._memory_reference_rounds: list[dict[str, torch.Tensor | int]] = []
         self.state: dict[str, Any] | None = None
+        self.policy_fingerprint: str | None = None
         self.collected_rollout_ids: list[int] = []
         self._bootstrap(start_rollout_id)
 
@@ -99,27 +108,60 @@ class MegatronSegmentGate:
         self.state = bootstrap["state"]
         self.collected_rollout_ids = list(bootstrap["collected_rollout_ids"])
 
+        if self.mode == "fixed":
+            fixed_policy = parse_fixed_segment_gate_policy(bootstrap["effective_policy"])
+            if fixed_policy.fingerprint != bootstrap["policy_fingerprint"]:
+                raise RuntimeError("fixed segment-gate policy changed while workers were starting")
+            self.config = fixed_policy.config
+            self.policy_fingerprint = fixed_policy.fingerprint
+
         if self.state is not None:
-            logger.info(
-                "Loaded absolute-risk segment-gate calibration; " "activation_rollout=%s state=%s",
-                self.state["reference_window"]["activation_rollout"],
-                self.state_path,
-            )
+            if self.mode == "fixed":
+                logger.info(
+                    "Loaded fixed absolute-risk segment-gate policy; "
+                    "activation_rollout=%s scope=%s weight_min=%s budget_max=%s "
+                    "thresholds=%s fingerprint=%s config=%s",
+                    self.config.activation_rollout,
+                    self.config.apply_scope,
+                    self.config.weight_min,
+                    self.config.budget_max,
+                    self.state["thresholds"],
+                    self.policy_fingerprint,
+                    self.config_path,
+                )
+            else:
+                logger.info(
+                    "Loaded absolute-risk segment-gate calibration; " "activation_rollout=%s state=%s",
+                    self.state["reference_window"]["activation_rollout"],
+                    self.config_path,
+                )
 
     def _bootstrap_on_coordinator(self, start_rollout_id: int) -> dict[str, Any]:
         assert self._is_coordinator
-        if self.state_path is None:
+        if self.mode == "fixed":
+            assert self.config_path is not None
+            policy = load_fixed_segment_gate_policy(self.config_path)
+            self._snapshot_fixed_policy(policy)
+            return {
+                "error": None,
+                "state": policy.state,
+                "collected_rollout_ids": [],
+                "effective_policy": policy.effective_policy,
+                "policy_fingerprint": policy.fingerprint,
+            }
+
+        if self.config_path is None:
             if start_rollout_id > self.config.ref_start_rollout:
                 raise ValueError(
-                    "absolute-risk segment gate has no state path, but training starts "
+                    "absolute-risk segment gate has no config path, but training starts "
                     f"after the reference-window start ({start_rollout_id} > "
-                    f"{self.config.ref_start_rollout}); pass --seg-state-path to resume"
+                    f"{self.config.ref_start_rollout}); pass --seg-config-path to resume"
                 )
             self._partial = {"collected_rollout_ids": []}
-        elif self.state_path.exists():
+        elif self.config_path.exists():
             validate_final_state_resume(start_rollout_id, self.config)
             assert self.partial_path is not None
-            self.state = load_segment_gate_state(self.state_path, self.config)
+            self.state = load_segment_gate_state(self.config_path, self.config)
             self.collected_rollout_ids = list(self.state["reference_window"]["rollout_ids"])
             if self.partial_path.exists():
                 logger.warning(
@@ -128,7 +170,7 @@ class MegatronSegmentGate:
                 )
         elif self.partial_path is not None and self.partial_path.exists():
             self._partial = load_partial_state(self.partial_path, self.config)
-            validate_partial_shards(self.state_path, self._partial)
+            validate_partial_shards(self.config_path, self._partial)
             removed_entries = reconcile_partial_state(
                 self._partial,
                 start_rollout_id,
@@ -136,7 +178,7 @@ class MegatronSegmentGate:
             )
             if removed_entries:
                 save_partial_state(self.partial_path, self._partial)
-                remove_reference_shards(self.state_path, removed_entries)
+                remove_reference_shards(self.config_path, removed_entries)
                 logger.warning(
                     "Truncated absolute-risk segment-gate partial state to %s "
                     "reference rollouts after checkpoint rollback",
@@ -166,14 +208,39 @@ class MegatronSegmentGate:
             "collected_rollout_ids": self.collected_rollout_ids,
         }
 
+    def _snapshot_fixed_policy(self, policy: FixedSegmentGatePolicy) -> None:
+        save_dir = getattr(self.args, "save", None)
+        if save_dir is None:
+            return
+        snapshot_path, existing = snapshot_fixed_segment_gate_policy(save_dir, policy)
+        mismatched_by_dir: dict[Path, list[str]] = {}
+        if existing:
+            mismatched_by_dir[Path(save_dir)] = [path.name for path in existing]
+
+        load_dir = getattr(self.args, "load", None)
+        if load_dir is not None and Path(load_dir) != Path(save_dir):
+            load_snapshots = sorted(Path(load_dir).glob("segment_gate_effective_policy.*.json"))
+            mismatched_load = [path.name for path in load_snapshots if policy.fingerprint not in path.name]
+            if mismatched_load:
+                mismatched_by_dir[Path(load_dir)] = mismatched_load
+
+        if mismatched_by_dir:
+            logger.warning(
+                "Fixed segment-gate policy differs from policy snapshots associated "
+                "with the load/save checkpoint directories; continuing for intentional "
+                "debugging. existing=%s new=%s",
+                mismatched_by_dir,
+                snapshot_path.name,
+            )
+
     def _finalize_reference(self) -> None:
         assert self._is_coordinator
         assert self._partial is not None
-        if self.state_path is None:
+        if self.config_path is None:
             merged_reference = merge_reference_payloads(self._memory_reference_rounds)
         else:
             merged_reference = merge_reference_shards(
-                self.state_path,
+                self.config_path,
                 self._partial,
             )
 
@@ -182,10 +249,10 @@ class MegatronSegmentGate:
             collected_rollout_ids=self._partial["collected_rollout_ids"],
             config=self.config,
         )
-        if self.state_path is not None:
+        if self.config_path is not None:
             assert self.partial_path is not None
-            save_segment_gate_state(self.state_path, self.state)
-            remove_reference_shards(self.state_path, list(self._partial["rounds"]))
+            save_segment_gate_state(self.config_path, self.state)
+            remove_reference_shards(self.config_path, list(self._partial["rounds"]))
             if self.partial_path.exists():
                 self.partial_path.unlink()
         self._memory_reference_rounds.clear()
@@ -195,7 +262,7 @@ class MegatronSegmentGate:
             self.state["thresholds"]["tau_repair"],
             self.state["thresholds"]["pf"],
             self.state["thresholds"]["union_fpr"],
-            self.state_path if self.state_path is not None else "<memory-only>",
+            self.config_path if self.config_path is not None else "<memory-only>",
         )
 
     @staticmethod
@@ -277,12 +344,12 @@ class MegatronSegmentGate:
                 try:
                     assert self._partial is not None
                     merged_payload = merge_reference_payloads(gathered_payloads)
-                    if self.state_path is None:
+                    if self.config_path is None:
                         self._memory_reference_rounds.append(merged_payload)
                         round_entry = None
                     else:
                         round_entry = save_reference_round_shard(
-                            self.state_path,
+                            self.config_path,
                             rollout_id,
                             merged_payload,
                         )
@@ -475,6 +542,14 @@ class MegatronSegmentGate:
             accepted_candidate_mask,
             budget_saturated=decision["budget_saturated"],
         )
+        metrics.update(
+            {
+                "seg_gate_active": 1.0,
+                "seg_policy_fixed": float(self.mode == "fixed"),
+                "seg_ref_progress": 1.0,
+                "seg_ref_ready": 1.0,
+            }
+        )
         self._attach_scalar_metrics(rollout_data, metrics)
 
     def prepare_rollout(
@@ -490,6 +565,24 @@ class MegatronSegmentGate:
                 f"per rollout; got {num_steps_per_rollout}"
             )
 
+        if self.mode == "fixed":
+            if not segment_gate_is_active(self.config, rollout_id):
+                # The downstream loss expects a weight tensor even when the
+                # gate is inactive. All-ones is the exact no-op representation.
+                self._attach_unit_weights(rollout_data)
+                self._attach_scalar_metrics(
+                    rollout_data,
+                    {
+                        "seg_ref_progress": 1.0,
+                        "seg_ref_ready": 1.0,
+                        "seg_gate_active": 0.0,
+                        "seg_policy_fixed": 1.0,
+                    },
+                )
+                return
+            self._apply_active_gate(rollout_data)
+            return
+
         if rollout_id < self.config.ref_start_rollout:
             self._attach_unit_weights(rollout_data)
             self._attach_scalar_metrics(
@@ -497,6 +590,8 @@ class MegatronSegmentGate:
                 {
                     "seg_ref_progress": 0.0,
                     "seg_ref_ready": 0.0,
+                    "seg_gate_active": 0.0,
+                    "seg_policy_fixed": 0.0,
                 },
             )
             return
@@ -510,6 +605,8 @@ class MegatronSegmentGate:
                 {
                     "seg_ref_progress": len(self.collected_rollout_ids) / self.config.ref_rounds,
                     "seg_ref_ready": float(self.state is not None),
+                    "seg_gate_active": 0.0,
+                    "seg_policy_fixed": 0.0,
                 },
             )
             return

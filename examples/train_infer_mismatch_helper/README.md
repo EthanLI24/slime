@@ -191,19 +191,29 @@ Minimal configuration:
 --update-weights-interval 1 \
 --tensor-model-parallel-size 1 \
 --seg-enable \
+--seg-mode calibrate \
+--seg-config-path /path/to/segment-gate.json \
 --seg-window-size 128 \
 --seg-apply-scope q3 \
 --seg-ref-start-rollout 0 \
---seg-ref-rounds 20 \
---seg-state-path /path/to/segment-gate.json
+--seg-ref-rounds 20
 ```
 
-`--seg-state-path` is optional. When omitted, reference statistics are kept in
-memory and interruption during the reference window cannot be resumed. When a
-path is supplied, the final calibration is stored in the requested JSON file,
-while incremental reference shards use the adjacent `.partial.pt` manifest and
+`--seg-mode calibrate` preserves online calibration. `--seg-config-path` is
+optional in this mode: without it, reference statistics live only in memory;
+with it, the final state is loaded from or saved to that JSON path, while
+incremental reference shards use the adjacent `.partial.pt` manifest and
 `.partial.d` directory. An existing final state is loaded only when the model
 checkpoint starts at or after the configured activation rollout.
+
+`--seg-mode fixed` requires `--seg-config-path` to point to a complete fixed
+policy JSON. The policy supplies activation rollout, application scope,
+weight/budget controls, window size, and all frozen thresholds. Fixed mode does
+not collect reference data or run calibration; before activation it is an exact
+no-op, and it activates immediately when resuming after the configured rollout.
+The fixed policy's canonical behavior hash is logged and snapshotted in the
+checkpoint save directory. Changing it emits a warning but does not block a
+debugging run.
 
 `--seg-apply-scope` is a runtime choice and does not change the frozen
 calibration thresholds, so `q3` and `whole` ablation arms may reuse the same
@@ -232,6 +242,8 @@ The main rollout metrics are:
 | `seg_candidate_segments`, `seg_admitted_segments` | Candidate and whole-segment admission counts |
 | `seg_applied_weight_mean` | Mean retained weight over the configured Q3/Whole application scope |
 | `seg_q3_weight_mean` | Mean retained weight over eligible negative-delta tokens |
+| `seg_gate_active` | Whether Segment Gate is active for this rollout |
+| `seg_policy_fixed` | Whether the active configuration comes from a fixed policy |
 
 ## Q3 Deep-Gap Repair
 
@@ -298,7 +310,8 @@ Configuration, on top of the segment-gate flags above:
 (recovery strength relative to the global RL signal) and
 `--seg-repair-huber-kappa` is $\kappa$ (knee and force cap).
 `--seg-quantile-repair` sets $\tau_r$ and is part of the calibration
-fingerprint, so changing it invalidates an existing `--seg-state-path` file.
+fingerprint, so changing it invalidates an existing calibration state loaded
+through `--seg-config-path`.
 
 Repair stays inactive during the reference window, for the same reason the gate
 does: $\tau_r$ is not frozen yet. Its metrics are still reported as zeros there,

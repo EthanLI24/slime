@@ -25,7 +25,9 @@ import torch.nn.functional as F
 SEGMENT_GATE_SCHEMA_VERSION = 1
 SEGMENT_GATE_PARTIAL_SCHEMA_VERSION = 2
 SEGMENT_GATE_ALGORITHM = "absolute_risk_segment_gate_v1"
+SEGMENT_GATE_DELTA_DEFINITION = "old_train_logprob_minus_rollout_logprob"
 SEGMENT_GATE_APPLY_SCOPES = frozenset({"q3", "whole"})
+SEGMENT_GATE_MODES = frozenset({"calibrate", "fixed"})
 QUANTILE_INTERPOLATION = "higher"
 REFERENCE_TENSOR_FIELDS = {
     "all_negative_depths": torch.float32,
@@ -38,6 +40,7 @@ REFERENCE_TENSOR_FIELDS = {
 
 @dataclass(frozen=True)
 class SegmentGateConfig:
+    mode: str = "calibrate"
     window_size: int = 128
     apply_scope: str = "q3"
     ref_start_rollout: int = 0
@@ -48,12 +51,20 @@ class SegmentGateConfig:
     quantile_full: float = 0.999
     weight_min: float = 0.1
     budget_max: float = 0.25
+    fixed_activation_rollout: int | None = None
 
     @property
     def activation_rollout(self) -> int:
+        if self.mode == "fixed":
+            assert self.fixed_activation_rollout is not None
+            return self.fixed_activation_rollout
         return self.ref_start_rollout + self.ref_rounds
 
     def validate(self) -> None:
+        if self.mode not in SEGMENT_GATE_MODES:
+            raise ValueError(
+                "absolute-risk segment gate mode must be one of " f"{sorted(SEGMENT_GATE_MODES)}, got {self.mode!r}"
+            )
         if self.window_size <= 0:
             raise ValueError("absolute-risk segment gate window_size must be positive")
         if self.apply_scope not in SEGMENT_GATE_APPLY_SCOPES:
@@ -61,24 +72,30 @@ class SegmentGateConfig:
                 "absolute-risk segment gate apply_scope must be one of "
                 f"{sorted(SEGMENT_GATE_APPLY_SCOPES)}, got {self.apply_scope!r}"
             )
-        if self.ref_start_rollout < 0:
-            raise ValueError("absolute-risk segment gate ref_start_rollout must be non-negative")
-        if self.ref_rounds <= 0:
-            raise ValueError("absolute-risk segment gate ref_rounds must be positive")
-        for name, value in [
-            ("target_fpr", self.target_fpr),
-            ("quantile_deep", self.quantile_deep),
-            ("quantile_repair", self.quantile_repair),
-            ("quantile_full", self.quantile_full),
-        ]:
-            if not 0 < value < 1:
-                raise ValueError(f"absolute-risk segment gate {name} must be in (0, 1), got {value}")
+        if self.mode == "fixed":
+            if self.fixed_activation_rollout is None or self.fixed_activation_rollout < 0:
+                raise ValueError("fixed segment gate activation_rollout must be a non-negative integer")
+        else:
+            if self.fixed_activation_rollout is not None:
+                raise ValueError("calibrate segment gate cannot set fixed_activation_rollout")
+            if self.ref_start_rollout < 0:
+                raise ValueError("absolute-risk segment gate ref_start_rollout must be non-negative")
+            if self.ref_rounds <= 0:
+                raise ValueError("absolute-risk segment gate ref_rounds must be positive")
+            for name, value in [
+                ("target_fpr", self.target_fpr),
+                ("quantile_deep", self.quantile_deep),
+                ("quantile_repair", self.quantile_repair),
+                ("quantile_full", self.quantile_full),
+            ]:
+                if not 0 < value < 1:
+                    raise ValueError(f"absolute-risk segment gate {name} must be in (0, 1), got {value}")
+            if self.quantile_deep <= self.quantile_repair:
+                raise ValueError("absolute-risk segment gate quantile_deep must be greater than quantile_repair")
         if not 0 <= self.weight_min <= 1:
             raise ValueError(f"absolute-risk segment gate weight_min must be in [0, 1], got {self.weight_min}")
         if not 0 <= self.budget_max <= 1:
             raise ValueError(f"absolute-risk segment gate budget_max must be in [0, 1], got {self.budget_max}")
-        if self.quantile_deep <= self.quantile_repair:
-            raise ValueError("absolute-risk segment gate quantile_deep must be greater than quantile_repair")
 
     def calibration_parameters(self) -> dict[str, Any]:
         """Return parameters that determine the frozen reference thresholds."""
@@ -94,13 +111,192 @@ class SegmentGateConfig:
             "quantile_repair": self.quantile_repair,
             "quantile_full": self.quantile_full,
             "quantile_interpolation": QUANTILE_INTERPOLATION,
-            "delta_definition": "old_train_logprob_minus_rollout_logprob",
+            "delta_definition": SEGMENT_GATE_DELTA_DEFINITION,
         }
+
+
+@dataclass(frozen=True)
+class FixedSegmentGatePolicy:
+    config: SegmentGateConfig
+    state: dict[str, Any]
+    effective_policy: dict[str, Any]
+    fingerprint: str
+
+
+def segment_gate_is_active(config: SegmentGateConfig, rollout_id: int) -> bool:
+    """Return whether the gate changes PG weights at this rollout."""
+
+    return rollout_id >= config.activation_rollout
 
 
 def segment_gate_fingerprint(config: SegmentGateConfig) -> str:
     payload = json.dumps(config.calibration_parameters(), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _require_json_mapping(value: Any, name: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError(f"fixed segment-gate policy {name} must be a JSON object")
+    return value
+
+
+def _require_json_int(value: Any, name: str, *, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"fixed segment-gate policy {name} must be an integer >= {minimum}")
+    return value
+
+
+def _require_finite_number(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"fixed segment-gate policy {name} must be a finite number")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"fixed segment-gate policy {name} must be a finite number")
+    return result
+
+
+def _fixed_feature_from_json(
+    thresholds: dict[str, Any],
+    name: str,
+) -> dict[str, bool | float]:
+    feature = _require_json_mapping(thresholds.get(name), f"thresholds.{name}")
+    allowed = {"active", "theta_ref", "theta_full"}
+    unknown = set(feature) - allowed
+    if unknown:
+        raise ValueError(f"fixed segment-gate policy thresholds.{name} has unknown fields: {sorted(unknown)}")
+    active = feature.get("active")
+    if not isinstance(active, bool):
+        raise ValueError(f"fixed segment-gate policy thresholds.{name}.active must be boolean")
+    theta_ref = _require_finite_number(feature.get("theta_ref"), f"thresholds.{name}.theta_ref")
+    theta_full = _require_finite_number(feature.get("theta_full"), f"thresholds.{name}.theta_full")
+    if active and theta_full <= theta_ref:
+        raise ValueError(f"fixed segment-gate policy active thresholds.{name} requires theta_full > theta_ref")
+    if not active and theta_full < theta_ref:
+        raise ValueError(f"fixed segment-gate policy inactive thresholds.{name} requires theta_full >= theta_ref")
+    if name == "x2" and not (0 <= theta_ref <= 1 and 0 <= theta_full <= 1):
+        raise ValueError("fixed segment-gate policy thresholds.x2 values must be in [0, 1]")
+    return {
+        "active": active,
+        "theta_ref": theta_ref,
+        "theta_full": theta_full,
+    }
+
+
+def parse_fixed_segment_gate_policy(payload: Any) -> FixedSegmentGatePolicy:
+    """Validate and canonicalize a complete fixed segment-gate policy."""
+
+    policy = _require_json_mapping(payload, "root")
+    allowed = {
+        "schema_version",
+        "algorithm",
+        "delta_definition",
+        "window_size",
+        "activation_rollout",
+        "apply_scope",
+        "weight_min",
+        "budget_max",
+        "thresholds",
+        "provenance",
+    }
+    unknown = set(policy) - allowed
+    if unknown:
+        raise ValueError(f"fixed segment-gate policy has unknown fields: {sorted(unknown)}")
+    if policy.get("schema_version") != SEGMENT_GATE_SCHEMA_VERSION:
+        raise ValueError(
+            "unsupported fixed segment-gate policy schema "
+            f"{policy.get('schema_version')}; expected {SEGMENT_GATE_SCHEMA_VERSION}"
+        )
+    if policy.get("algorithm") != SEGMENT_GATE_ALGORITHM:
+        raise ValueError(f"unexpected fixed segment-gate policy algorithm {policy.get('algorithm')}")
+    if policy.get("delta_definition") != SEGMENT_GATE_DELTA_DEFINITION:
+        raise ValueError(
+            "unexpected fixed segment-gate policy delta_definition " f"{policy.get('delta_definition')!r}"
+        )
+
+    window_size = _require_json_int(policy.get("window_size"), "window_size", minimum=1)
+    activation_rollout = _require_json_int(policy.get("activation_rollout"), "activation_rollout")
+    apply_scope = policy.get("apply_scope")
+    if apply_scope not in SEGMENT_GATE_APPLY_SCOPES:
+        raise ValueError(
+            "fixed segment-gate policy apply_scope must be one of "
+            f"{sorted(SEGMENT_GATE_APPLY_SCOPES)}, got {apply_scope!r}"
+        )
+    weight_min = _require_finite_number(policy.get("weight_min"), "weight_min")
+    budget_max = _require_finite_number(policy.get("budget_max"), "budget_max")
+    if not 0 <= weight_min <= 1:
+        raise ValueError("fixed segment-gate policy weight_min must be in [0, 1]")
+    if not 0 <= budget_max <= 1:
+        raise ValueError("fixed segment-gate policy budget_max must be in [0, 1]")
+
+    thresholds = _require_json_mapping(policy.get("thresholds"), "thresholds")
+    threshold_allowed = {"tau_deep", "tau_repair", "x1", "x2"}
+    threshold_unknown = set(thresholds) - threshold_allowed
+    if threshold_unknown:
+        raise ValueError(f"fixed segment-gate policy thresholds has unknown fields: {sorted(threshold_unknown)}")
+    tau_deep = _require_finite_number(thresholds.get("tau_deep"), "thresholds.tau_deep")
+    tau_repair = _require_finite_number(thresholds.get("tau_repair"), "thresholds.tau_repair")
+    if tau_deep <= 0 or tau_repair <= 0:
+        raise ValueError("fixed segment-gate policy tau_deep and tau_repair must be positive")
+    if tau_deep <= tau_repair:
+        raise ValueError("fixed segment-gate policy tau_deep must be greater than tau_repair")
+    x1 = _fixed_feature_from_json(thresholds, "x1")
+    x2 = _fixed_feature_from_json(thresholds, "x2")
+    if not x1["active"] and not x2["active"]:
+        raise ValueError("fixed segment-gate policy must have at least one active feature")
+
+    provenance = policy.get("provenance", {})
+    _require_json_mapping(provenance, "provenance")
+    effective_policy = {
+        "schema_version": SEGMENT_GATE_SCHEMA_VERSION,
+        "algorithm": SEGMENT_GATE_ALGORITHM,
+        "delta_definition": SEGMENT_GATE_DELTA_DEFINITION,
+        "window_size": window_size,
+        "activation_rollout": activation_rollout,
+        "apply_scope": apply_scope,
+        "weight_min": weight_min,
+        "budget_max": budget_max,
+        "thresholds": {
+            "tau_deep": tau_deep,
+            "tau_repair": tau_repair,
+            "x1": x1,
+            "x2": x2,
+        },
+    }
+    canonical = json.dumps(effective_policy, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    fingerprint = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    state = {
+        "schema_version": SEGMENT_GATE_SCHEMA_VERSION,
+        "algorithm": SEGMENT_GATE_ALGORITHM,
+        "thresholds": effective_policy["thresholds"],
+        "fixed_policy_fingerprint": fingerprint,
+    }
+    config = SegmentGateConfig(
+        mode="fixed",
+        window_size=window_size,
+        apply_scope=apply_scope,
+        weight_min=weight_min,
+        budget_max=budget_max,
+        fixed_activation_rollout=activation_rollout,
+    )
+    config.validate()
+    return FixedSegmentGatePolicy(
+        config=config,
+        state=state,
+        effective_policy=effective_policy,
+        fingerprint=fingerprint,
+    )
+
+
+def load_fixed_segment_gate_policy(path: str | Path) -> FixedSegmentGatePolicy:
+    path = Path(path)
+    if not path.is_file():
+        raise ValueError(f"fixed segment-gate policy does not exist: {path}")
+    try:
+        with path.open(encoding="utf-8") as file:
+            payload = json.load(file)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid fixed segment-gate policy JSON at {path}: {exc}") from exc
+    return parse_fixed_segment_gate_policy(payload)
 
 
 def _pad_to_segments(value: torch.Tensor, num_segments: int, window_size: int) -> torch.Tensor:
@@ -551,6 +747,22 @@ def save_segment_gate_state(path: str | Path, state: dict[str, Any]) -> None:
     finally:
         if tmp_path.exists():
             tmp_path.unlink()
+
+
+def snapshot_fixed_segment_gate_policy(
+    save_dir: str | Path,
+    policy: FixedSegmentGatePolicy,
+) -> tuple[Path, list[Path]]:
+    """Persist a hash-named policy snapshot without blocking policy changes."""
+
+    snapshot_dir = Path(save_dir)
+    snapshot_path = snapshot_dir / f"segment_gate_effective_policy.{policy.fingerprint}.json"
+    existing = sorted(
+        path for path in snapshot_dir.glob("segment_gate_effective_policy.*.json") if path != snapshot_path
+    )
+    if not snapshot_path.exists():
+        save_segment_gate_state(snapshot_path, policy.effective_policy)
+    return snapshot_path, existing
 
 
 def load_segment_gate_state(
@@ -1306,7 +1518,18 @@ def local_gate_statistics(
 
 
 def config_from_args(args: Any) -> SegmentGateConfig:
+    mode = getattr(args, "seg_mode", "calibrate")
+    config_path = getattr(args, "seg_config_path", None)
+    if mode == "fixed":
+        if config_path is None:
+            raise ValueError("fixed segment gate requires --seg-config-path")
+        return load_fixed_segment_gate_policy(config_path).config
+    if mode != "calibrate":
+        raise ValueError(
+            "absolute-risk segment gate mode must be one of " f"{sorted(SEGMENT_GATE_MODES)}, got {mode!r}"
+        )
     config = SegmentGateConfig(
+        mode="calibrate",
         window_size=args.seg_window_size,
         apply_scope=args.seg_apply_scope,
         ref_start_rollout=args.seg_ref_start_rollout,
@@ -1319,6 +1542,10 @@ def config_from_args(args: Any) -> SegmentGateConfig:
         budget_max=args.seg_budget_max,
     )
     config.validate()
+    if config_path is not None and Path(config_path).exists():
+        # Fail before launching distributed workers when the unified path points
+        # at a fixed policy (or an incompatible calibration) in calibrate mode.
+        load_segment_gate_state(config_path, config)
     return config
 
 
