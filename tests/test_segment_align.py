@@ -751,6 +751,8 @@ def _valid_training_args(**overrides):
         "custom_tis_function_path": None,
         "use_opsm": False,
         "custom_pg_loss_reducer_function_path": None,
+        "loss_type": "policy_loss",
+        "custom_loss_function_path": None,
         "calculate_per_token_loss": True,
         "use_opd": False,
         "use_rollout_logprobs": False,
@@ -781,6 +783,19 @@ def _valid_training_args(**overrides):
 def test_training_arg_validation_catches_implicit_multi_step_and_missing_advantages():
     validate_segment_gate_training_args(_valid_training_args())
     validate_segment_gate_training_args(_valid_training_args(num_steps_per_rollout=1))
+    with pytest.raises(ValueError, match="requires --calculate-per-token-loss"):
+        validate_segment_gate_training_args(_valid_training_args(calculate_per_token_loss=False))
+    validate_segment_gate_training_args(
+        _valid_training_args(
+            loss_type="custom_loss",
+            custom_loss_function_path="infix_gp95_loss.a3gate_custom_loss",
+            calculate_per_token_loss=False,
+        )
+    )
+    with pytest.raises(ValueError, match="requires --calculate-per-token-loss"):
+        validate_segment_gate_training_args(
+            _valid_training_args(loss_type="custom_loss", calculate_per_token_loss=False)
+        )
     with pytest.raises(ValueError, match="num-steps-per-rollout 1"):
         validate_segment_gate_training_args(_valid_training_args(num_steps_per_rollout=2))
     with pytest.raises(ValueError, match="exactly one optimizer step"):

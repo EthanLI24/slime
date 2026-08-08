@@ -1584,10 +1584,16 @@ def validate_segment_gate_training_args(args: Any) -> SegmentGateConfig:
         raise ValueError("absolute-risk segment gate does not support --use-opsm")
     if args.custom_pg_loss_reducer_function_path is not None:
         raise ValueError("absolute-risk segment gate requires the standard fixed-token PG reducer")
-    if not args.calculate_per_token_loss:
+    custom_loss_owns_pg_reduction = (
+        getattr(args, "loss_type", "policy_loss") == "custom_loss"
+        and getattr(args, "custom_loss_function_path", None) is not None
+    )
+    if not args.calculate_per_token_loss and not custom_loss_owns_pg_reduction:
         raise ValueError(
             "absolute-risk segment gate requires --calculate-per-token-loss "
-            "so the PG-mass budget matches the documented fixed-token denominator"
+            "so the PG-mass budget matches the documented fixed-token denominator; "
+            "an explicit --loss-type custom_loss with --custom-loss-function-path "
+            "may own the PG reduction instead"
         )
     if args.use_opd:
         raise ValueError("absolute-risk segment gate currently does not support token-varying " "OPD advantages")
